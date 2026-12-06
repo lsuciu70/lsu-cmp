@@ -21,6 +21,36 @@ void test_request_frame() {
   TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, data, 8);
 }
 
+void test_multi_pid_request() {
+  const uint8_t pids[] = {0x0C, 0x0D, 0x0B, 0x05, 0x42, 0x10};
+  uint8_t data[8];
+  obd::buildRequest(0x01, pids, 6, data);
+  const uint8_t expected[] = {0x07, 0x01, 0x0C, 0x0D, 0x0B, 0x05, 0x42, 0x10};
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, data, 8);
+  obd::buildRequest(0x01, pids, 2, data);
+  const uint8_t two[] = {0x03, 0x01, 0x0C, 0x0D, 0xAA, 0xAA, 0xAA, 0xAA};
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(two, data, 8);
+
+  TEST_ASSERT_TRUE(obd::isAllowedRequest(0x01, pids, 6));
+  TEST_ASSERT_FALSE(obd::isAllowedRequest(0x01, pids, 0));
+  TEST_ASSERT_FALSE(obd::isAllowedRequest(0x01, pids, 7));
+  const uint8_t vin[] = {0x02, 0x0A};
+  TEST_ASSERT_TRUE(obd::isAllowedRequest(0x09, vin, 1));
+  TEST_ASSERT_FALSE(obd::isAllowedRequest(0x09, vin, 2));  // several PIDs: mode 01 only
+}
+
+void test_mode01_data_lengths() {
+  TEST_ASSERT_EQUAL(4, obd::mode01DataLength(0x00));
+  TEST_ASSERT_EQUAL(4, obd::mode01DataLength(0x60));
+  TEST_ASSERT_EQUAL(4, obd::mode01DataLength(0x01));
+  TEST_ASSERT_EQUAL(2, obd::mode01DataLength(0x0C));
+  TEST_ASSERT_EQUAL(1, obd::mode01DataLength(0x0D));
+  TEST_ASSERT_EQUAL(2, obd::mode01DataLength(0x42));
+  TEST_ASSERT_EQUAL(1, obd::mode01DataLength(0x49));
+  TEST_ASSERT_EQUAL(4, obd::mode01DataLength(0x24));
+  TEST_ASSERT_EQUAL(0, obd::mode01DataLength(0x61));  // not known here
+}
+
 void test_response_ids() {
   TEST_ASSERT_FALSE(obd::isResponseId(0x7E7, false));
   TEST_ASSERT_TRUE(obd::isResponseId(0x7E8, false));
@@ -58,6 +88,8 @@ int main() {
   UNITY_BEGIN();
   RUN_TEST(test_whitelist);
   RUN_TEST(test_request_frame);
+  RUN_TEST(test_multi_pid_request);
+  RUN_TEST(test_mode01_data_lengths);
   RUN_TEST(test_response_ids);
   RUN_TEST(test_first_frame);
   RUN_TEST(test_flow_control);

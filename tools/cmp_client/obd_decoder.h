@@ -12,10 +12,11 @@
 
 class ObdDecoder {
  public:
-  // Feeds one CAN frame. Returns one line per complete OBD2 response, e.g.
-  // "ECU 7E8  01 0C  engine speed = 812.5 rpm", or an empty string if the
-  // frame is not an OBD2 response or the response is still incomplete.
-  std::string feed(const cmp::CanFrame& frame, uint8_t dataLength);
+  // Feeds one CAN frame. Returns one line per value of a complete OBD2
+  // response, e.g. "ECU 7E8  01 0C  engine speed = 812.5 rpm" (several for
+  // a multi-PID mode 01 answer), or none if the frame is not an OBD2
+  // response or the response is still incomplete.
+  std::vector<std::string> feed(const cmp::CanFrame& frame, uint8_t dataLength);
 
   // "01 0C" -> engine speed, ...; empty if this PID has no formula here.
   static std::string pidName(uint8_t mode, uint8_t pid);
@@ -26,7 +27,8 @@ class ObdDecoder {
     uint8_t nextSeq = 1;
     std::vector<uint8_t> data;
   };
-  static std::string describe(uint32_t ecu, const std::vector<uint8_t>& payload);
+  static std::vector<std::string> describe(uint32_t ecu, const std::vector<uint8_t>& payload);
+  static std::string describeValue(uint8_t mode, uint8_t pid, const uint8_t* v, size_t nv);
 
   std::map<uint32_t, Pending> _pending;  // by response ID
 };

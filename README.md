@@ -73,7 +73,7 @@ as malformed CMP packets.
 | SUBSCRIBE | laptop → ESP32 | `"LSUS"` + uint64 laptop time, ns since the Unix epoch (12 bytes) |
 | UNSUBSCRIBE | laptop → ESP32 | `"LSUU"` (4 bytes) |
 | STATUS | ESP32 → laptop | `"LSUA"` + version + CAN state and counters (40 bytes), reply to every SUBSCRIBE |
-| REQUEST | laptop → ESP32 | `"LSUR"` + OBD2 mode + PID (6 bytes): put one OBD2 request on the bus |
+| REQUEST | laptop → ESP32 | `"LSUR"` + OBD2 mode + 1–6 PIDs (6–11 bytes; several PIDs: mode 01 only): put one OBD2 request on the bus |
 | REQUEST_RESULT | ESP32 → laptop | `"LSUK"` + mode + PID + result (7 bytes), reply to every REQUEST |
 | WATCH | laptop → ESP32 | `"LSUW"` + count + count × (mode, PID), up to 16: the mode 01 PIDs to poll for this client; resent every 4 s, replaces the previous list, no reply |
 
@@ -112,7 +112,12 @@ as malformed CMP packets.
   wait in a queue of 8 and go before the watched PIDs. A request already
   waiting is not queued twice; only a full queue refuses as busy.
   REQUEST_RESULT "sent" means accepted; a transmit error later only shows
-  in the board's stats (`tx_err`).
+  in the board's stats (`tx_err`). A REQUEST may carry up to 6 mode 01
+  PIDs (`07 01 0C 0D 0B 05 42 10`, SAE J1979); the ECU answers them in one
+  multi-frame response, which the decoders split by the PIDs' known data
+  lengths (an unknown PID ends the split and is shown in hex). Tested on
+  the Golf (2026-12-06): `07 01 0C 0D 0B 05 42 10` is answered in one
+  16-byte message (first frame after ~6 ms, all six values in ~8 ms).
 - **ECUs silent** (no answer for 2 s, e.g. ignition off): the board polls
   one watched PID per second instead of 50, and goes back to full rate at
   the first answer.
@@ -191,7 +196,8 @@ the internal queue.
 
    OBD2: `--obd 01:0C,01:0D,09:02` (hex MODE:PID): the mode 01 PIDs go to
    the board as WATCH (renewed every 4 s), the others as REQUEST at the
-   same pace. Answers are decoded
+   same pace. `01:0C+0D+0B` sends up to 6 mode 01 PIDs in one REQUEST,
+   also every 4 s. Answers are decoded
    on lines starting with `=` (`= ECU 7E8  01 0C  engine speed = 800.5
    rpm`), refused requests on lines starting with `>`. Decoded: supported
    PIDs (01 00, 20, 40, ...), a dozen common mode 01 PIDs, VIN and ECU

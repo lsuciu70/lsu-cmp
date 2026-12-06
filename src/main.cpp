@@ -84,8 +84,17 @@ volatile uint32_t statTxErr = 0;
 volatile uint32_t statObdBusy = 0;
 
 // One-off OBD2 requests waiting for the bus (ring buffer, guarded by
-// requestMux); requestTask sends them before the watched PIDs.
-using ObdRequest = lsu::WatchEntry;
+// requestMux); requestTask sends them before the watched PIDs. A one-off
+// request may carry up to 6 mode 01 PIDs; watched PIDs go one per request.
+struct ObdRequest {
+  uint8_t mode = 0;
+  uint8_t count = 0;
+  uint8_t pids[obd::kMaxPidsPerRequest] = {};
+
+  bool sameAs(const ObdRequest& o) const {
+    return mode == o.mode && count == o.count && memcmp(pids, o.pids, count) == 0;
+  }
+};
 portMUX_TYPE requestMux = portMUX_INITIALIZER_UNLOCKED;
 ObdRequest requestQueue[kRequestQueueLen];
 int requestHead = 0, requestCount = 0;
@@ -215,16 +224,14 @@ void maybeSendFlowControl(const twai_message_t& msg) {
 
 // Queues an accepted request, unless the same one is already waiting (its
 // answer reaches every subscriber anyway). False if the queue is full.
-bool queueRequest(uint8_t mode, uint8_t pid) {
+bool queueRequest(const ObdRequest& req) {
   portENTER_CRITICAL(&requestMux);
   bool queued = false;
-  for (int i = 0; i < requestCount && !queued; i++) {
-    const ObdRequest& r = requestQueue[(requestHead + i) % kRequestQueueLen];
-    queued = r.mode == mode && r.pid == pid;
-  }
+  for (int i = 0; i < requestCount && !queued; i++)
+    queued = requestQueue[(requestHead + i) % kRequestQueueLen].sameAs(req);
   bool ok = queued || requestCount < kRequestQueueLen;
   if (!queued && ok) {
-    requestQueue[(requestHead + requestCount) % kRequestQueueLen] = {mode, pid};
+    requestQueue[(requestHead + requestCount) % kRequestQueueLen] = req;
     requestCount++;
   }
   portEXIT_CRITICAL(&requestMux);
@@ -243,11 +250,15 @@ bool popRequest(ObdRequest& out) {
   return any;
 }
 
-uint8_t handleRequest(const sockaddr_in& from, uint8_t mode, uint8_t pid) {
+uint8_t handleRequest(const sockaddr_in& from, uint8_t mode, const uint8_t* pids, int count) {
   if (!isSubscriber(from)) return lsu::kRequestNotSubscribed;
-  if (!obd::isAllowedRequest(mode, pid)) return lsu::kRequestNotAllowed;
+  if (!obd::isAllowedRequest(mode, pids, count)) return lsu::kRequestNotAllowed;
   if (!CAN_ACK) return lsu::kRequestTxDisabled;
-  if (!queueRequest(mode, pid)) {
+  ObdRequest req;
+  req.mode = mode;
+  req.count = uint8_t(count);
+  memcpy(req.pids, pids, count);
+  if (!queueRequest(req)) {
     statObdBusy++;
     return lsu::kRequestBusy;
   }
@@ -282,7 +293,7 @@ void handleWatch(const sockaddr_in& from, const lsu::WatchEntry* entries, int co
 
 // Union of the watched PIDs of all subscribers whose WATCH is recent
 // enough; returns its size.
-int watchedPids(ObdRequest out[]) {
+int watchedPids(lsu::WatchEntry out[]) {
   int64_t nowUs = esp_timer_get_time();
   int n = 0;
   portENTER_CRITICAL(&subMux);
@@ -298,9 +309,9 @@ int watchedPids(ObdRequest out[]) {
   return n;
 }
 
-void sendRequest(const ObdRequest& r) {
+void sendRequest(uint8_t mode, const uint8_t* pids, int count) {
   uint8_t data[8];
-  obd::buildRequest(r.mode, r.pid, data);
+  obd::buildRequest(mode, pids, count, data);
   // Before transmit: the first frame of the answer may come back quickly.
   uint32_t now = nowMs();
   lastRequestMs = now ? now : 1;
@@ -310,7 +321,7 @@ void sendRequest(const ObdRequest& r) {
 // Every kMinRequestIntervalMs: a queued one-off request if any, otherwise
 // the next watched PID (slowly while the ECUs are silent).
 void requestTask(void*) {
-  ObdRequest watched[kMaxSubscribers * lsu::kMaxWatch];
+  lsu::WatchEntry watched[kMaxSubscribers * lsu::kMaxWatch];
   int next = 0;
   uint32_t lastPollMs = 0;
   for (;;) {
@@ -326,9 +337,10 @@ void requestTask(void*) {
 
     ObdRequest r;
     if (popRequest(r)) {
-      sendRequest(r);
+      sendRequest(r.mode, r.pids, r.count);
     } else if (n > 0 && (!slow || now - lastPollMs >= kSlowPollMs)) {
-      sendRequest(watched[next++ % n]);
+      const lsu::WatchEntry& w = watched[next++ % n];
+      sendRequest(w.mode, &w.pid, 1);
       lastPollMs = now;
     }
   }
@@ -423,7 +435,7 @@ void sendStatus(const sockaddr_in& to) {
 }
 
 void controlTask(void*) {
-  uint8_t buf[32];
+  uint8_t buf[64];  // largest message: WATCH, lsu::kWatchMaxSize (37)
   for (;;) {
     sockaddr_in from{};
     socklen_t fromLen = sizeof(from);
@@ -432,14 +444,15 @@ void controlTask(void*) {
     char ip[16];
 
     uint64_t laptopNs;
-    uint8_t mode, pid;
+    uint8_t mode, pids[lsu::kMaxRequestPids];
+    int pidCount;
     lsu::WatchEntry watch[lsu::kMaxWatch];
     int watchCount;
     if (n > 0 && lsu::decodeWatch(buf, n, watch, watchCount)) {
       handleWatch(from, watch, watchCount);
-    } else if (n > 0 && lsu::decodeRequest(buf, n, mode, pid)) {
+    } else if (n > 0 && lsu::decodeRequest(buf, n, mode, pids, pidCount)) {
       uint8_t reply[lsu::kRequestResultSize];
-      lsu::encodeRequestResult(mode, pid, handleRequest(from, mode, pid), reply);
+      lsu::encodeRequestResult(mode, pids[0], handleRequest(from, mode, pids, pidCount), reply);
       sendto(controlSocket, reply, sizeof(reply), 0, (sockaddr*)&from, sizeof(from));
     } else if (n > 0 && lsu::decodeSubscribe(buf, n, laptopNs) && !otaInProgress) {
       portENTER_CRITICAL(&subMux);

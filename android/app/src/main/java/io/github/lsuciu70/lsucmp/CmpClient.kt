@@ -208,8 +208,8 @@ class CmpClient(private val scope: CoroutineScope) {
                     // starting over (new subscription), not 30000+ losses.
                     if (lost >= 0x8000) lost = 0
                     expectedSeq = (pkt.sequenceCounter + 1) and 0xFFFF
-                    val answer = decoder.feed(pkt.frame)
-                    if (answer != null) {
+                    val answers = decoder.feed(pkt.frame)
+                    if (answers.isNotEmpty()) {
                         lastAnswer = System.currentTimeMillis()
                         if (!_state.value.carAnswering) {
                             _state.update { it.copy(carAnswering = true) }
@@ -217,16 +217,16 @@ class CmpClient(private val scope: CoroutineScope) {
                         }
                     }
                     if (lost > 0) log("$lost packet(s) lost")
-                    if (answer != null && answer.mode == Obd.MODE_VEHICLE_INFO &&
-                        pending.remove(answer.mode to answer.pid)
-                    ) log("${answer.name}: ${answer.text}")
+                    for (a in answers)
+                        if (a.mode == Obd.MODE_VEHICLE_INFO && pending.remove(a.mode to a.pid))
+                            log("${a.name}: ${a.text}")
                     _state.update {
                         it.copy(
                             frames = it.frames + 1,
                             lost = it.lost + lost,
-                            values = if (answer == null) it.values
-                            else it.values + ((answer.mode shl 8 or answer.pid) to
-                                (answer to System.currentTimeMillis())),
+                            values = it.values + answers.map { a ->
+                                (a.mode shl 8 or a.pid) to (a to System.currentTimeMillis())
+                            },
                         )
                     }
                 }

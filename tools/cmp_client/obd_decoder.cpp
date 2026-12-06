@@ -71,63 +71,79 @@ std::string ObdDecoder::pidName(uint8_t mode, uint8_t pid) {
   return "";
 }
 
-std::string ObdDecoder::feed(const cmp::CanFrame& f, uint8_t n) {
-  if (!obd::isResponseId(f.id, f.extended) || f.rtr || n < 1) return "";
+std::vector<std::string> ObdDecoder::feed(const cmp::CanFrame& f, uint8_t n) {
+  if (!obd::isResponseId(f.id, f.extended) || f.rtr || n < 1) return {};
   const uint8_t* d = f.data;
   switch (d[0] >> 4) {
     case obd::kPciSingle: {
       size_t len = d[0] & 0x0F;
-      if (len == 0 || len + 1 > n) return "";
+      if (len == 0 || len + 1 > n) return {};
       _pending.erase(f.id);
       return describe(f.id, std::vector<uint8_t>(d + 1, d + 1 + len));
     }
     case obd::kPciFirst: {
-      if (n < 2) return "";
+      if (n < 2) return {};
       Pending& p = _pending[f.id];
       p = Pending{};
       p.length = size_t(d[0] & 0x0F) << 8 | d[1];
       p.data.assign(d + 2, d + n);
-      return "";
+      return {};
     }
     case obd::kPciConsecutive: {
       auto it = _pending.find(f.id);
-      if (it == _pending.end()) return "";
+      if (it == _pending.end()) return {};
       Pending& p = it->second;
       if ((d[0] & 0x0F) != p.nextSeq) {  // lost a frame: give up on it
         _pending.erase(it);
-        return "";
+        return {};
       }
       p.nextSeq = (p.nextSeq + 1) & 0x0F;
       p.data.insert(p.data.end(), d + 1, d + n);
-      if (p.data.size() < p.length) return "";
+      if (p.data.size() < p.length) return {};
       p.data.resize(p.length);
-      std::string line = describe(f.id, p.data);
+      std::vector<std::string> lines = describe(f.id, p.data);
       _pending.erase(it);
-      return line;
+      return lines;
     }
     default:
-      return "";
+      return {};
   }
 }
 
-std::string ObdDecoder::describe(uint32_t ecu, const std::vector<uint8_t>& r) {
+std::vector<std::string> ObdDecoder::describe(uint32_t ecu, const std::vector<uint8_t>& r) {
   char head[32];
   snprintf(head, sizeof(head), "ECU %03X  ", ecu);
-  std::string line = head;
   if (r.size() >= 3 && r[0] == obd::kNegativeResponse) {
     char b[64];
     snprintf(b, sizeof(b), "%02X     negative response, code %02X", r[1], r[2]);
-    return line + b;
+    return {head + std::string(b)};
   }
-  if (r.size() < 2 || r[0] < obd::kPositiveResponse) return line + "? " + hex(r.data(), r.size());
+  if (r.size() < 2 || r[0] < obd::kPositiveResponse) return {head + ("? " + hex(r.data(), r.size()))};
 
   uint8_t mode = r[0] - obd::kPositiveResponse;
-  uint8_t pid = r[1];
-  const uint8_t* v = r.data() + 2;
-  size_t nv = r.size() - 2;
+  if (mode != obd::kModeCurrentData)
+    return {head + describeValue(mode, r[1], r.data() + 2, r.size() - 2)};
+
+  // Mode 01: one or more (PID, data) pairs; split them by the PIDs' known
+  // lengths. An unknown PID ends the split: the rest is shown in hex.
+  std::vector<std::string> lines;
+  size_t pos = 1;
+  while (pos < r.size()) {
+    uint8_t pid = r[pos];
+    size_t len = size_t(obd::mode01DataLength(pid));
+    bool last = len == 0 || pos + 1 + len >= r.size();
+    if (len == 0 || pos + 1 + len > r.size()) len = r.size() - pos - 1;
+    lines.push_back(head + describeValue(mode, pid, r.data() + pos + 1, len));
+    if (last) break;
+    pos += 1 + len;
+  }
+  return lines;
+}
+
+std::string ObdDecoder::describeValue(uint8_t mode, uint8_t pid, const uint8_t* v, size_t nv) {
   char b[160];
   snprintf(b, sizeof(b), "%02X %02X  ", mode, pid);
-  line += b;
+  std::string line = b;
 
   if (mode == obd::kModeCurrentData) {
     if (const PidFormula* f = findMode01(pid); f && nv >= size_t(f->bytes)) {

@@ -116,32 +116,54 @@ class ObdDecoderTest {
 
     @Test fun decodesSingleFrameValues() {
         val dec = ObdDecoder()
-        val rpm = dec.feed(frame(0x7E8, 0x04, 0x41, 0x0C, 0x0C, 0x82))!!
+        val rpm = dec.feed(frame(0x7E8, 0x04, 0x41, 0x0C, 0x0C, 0x82)).single()
         assertEquals("engine speed", rpm.name)
         assertEquals(800.5, rpm.value!!, 1e-9)
-        assertEquals(83.0, dec.feed(frame(0x7E8, 0x03, 0x41, 0x05, 0x7B))!!.value!!, 1e-9)
-        assertEquals(14.17, dec.feed(frame(0x7E8, 0x04, 0x41, 0x42, 0x37, 0x5A))!!.value!!, 1e-9)
+        assertEquals(83.0, dec.feed(frame(0x7E8, 0x03, 0x41, 0x05, 0x7B)).single().value!!, 1e-9)
+        assertEquals(14.17, dec.feed(frame(0x7E8, 0x04, 0x41, 0x42, 0x37, 0x5A)).single().value!!, 1e-9)
     }
 
     @Test fun ignoresRequestsAndNegativeAnswers() {
         val dec = ObdDecoder()
-        assertNull(dec.feed(frame(0x7DF, 0x02, 0x01, 0x0C)))
-        assertNull(dec.feed(frame(0x7E8, 0x03, 0x7F, 0x09, 0x12)))
+        assertTrue(dec.feed(frame(0x7DF, 0x02, 0x01, 0x0C)).isEmpty())
+        assertTrue(dec.feed(frame(0x7E8, 0x03, 0x7F, 0x09, 0x12)).isEmpty())
     }
 
     @Test fun reassemblesVin() {
         val dec = ObdDecoder()
-        assertNull(dec.feed(frame(0x7E8, 0x10, 0x14, 0x49, 0x02, 0x01, 'W'.code, 'V'.code, 'W'.code)))
-        assertNull(dec.feed(frame(0x7E8, 0x21, 'Z'.code, 'Z'.code, 'Z'.code, 'A'.code, 'U'.code, 'Z'.code, 'H'.code)))
-        val vin = dec.feed(frame(0x7E8, 0x22, 'W'.code, '1'.code, '2'.code, '3'.code, '4'.code, '5'.code, '6'.code))!!
+        assertTrue(dec.feed(frame(0x7E8, 0x10, 0x14, 0x49, 0x02, 0x01, 'W'.code, 'V'.code, 'W'.code)).isEmpty())
+        assertTrue(dec.feed(frame(0x7E8, 0x21, 'Z'.code, 'Z'.code, 'Z'.code, 'A'.code, 'U'.code, 'Z'.code, 'H'.code)).isEmpty())
+        val vin = dec.feed(frame(0x7E8, 0x22, 'W'.code, '1'.code, '2'.code, '3'.code, '4'.code, '5'.code, '6'.code)).single()
         assertEquals("VIN", vin.name)
         assertEquals("WVWZZZAUZHW123456", vin.text)
+    }
+
+    @Test fun splitsMultiPidAnswer() {
+        // Answer to 07 01 0C 0D 0B 05 42 10: 16 bytes, first frame + 2 consecutive.
+        val dec = ObdDecoder()
+        assertTrue(dec.feed(frame(0x7E8, 0x10, 0x10, 0x41, 0x0C, 0x0C, 0x82, 0x0D, 0x00)).isEmpty())
+        assertTrue(dec.feed(frame(0x7E8, 0x21, 0x0B, 0x66, 0x05, 0x7B, 0x42, 0x37, 0x5A)).isEmpty())
+        val v = dec.feed(frame(0x7E8, 0x22, 0x10, 0x02, 0x9C))
+        assertEquals(listOf(0x0C, 0x0D, 0x0B, 0x05, 0x42, 0x10), v.map { it.pid })
+        assertEquals(800.5, v[0].value!!, 1e-9)
+        assertEquals(0.0, v[1].value!!, 1e-9)
+        assertEquals(102.0, v[2].value!!, 1e-9)
+        assertEquals(83.0, v[3].value!!, 1e-9)
+        assertEquals(14.17, v[4].value!!, 1e-9)
+        assertEquals(6.68, v[5].value!!, 1e-9)
+    }
+
+    @Test fun unknownPidInMultiAnswerTakesTheRest() {
+        val v = ObdDecoder().feed(frame(0x7E8, 0x06, 0x41, 0x0D, 0x32, 0x99, 0x01, 0x02))
+        assertEquals(2, v.size)
+        assertEquals(50.0, v[0].value!!, 1e-9)
+        assertEquals("01 02", v[1].text)
     }
 
     @Test fun dropsMultiFrameWithLostFrame() {
         val dec = ObdDecoder()
         dec.feed(frame(0x7E8, 0x10, 0x14, 0x49, 0x02, 0x01, 'W'.code, 'V'.code, 'W'.code))
-        assertNull(dec.feed(frame(0x7E8, 0x22, 'W'.code, '1'.code)))  // 0x21 missing
-        assertNull(dec.feed(frame(0x7E8, 0x21, 'Z'.code)))             // nothing pending any more
+        assertTrue(dec.feed(frame(0x7E8, 0x22, 'W'.code, '1'.code)).isEmpty())  // 0x21 missing
+        assertTrue(dec.feed(frame(0x7E8, 0x21, 'Z'.code)).isEmpty())             // nothing pending any more
     }
 }

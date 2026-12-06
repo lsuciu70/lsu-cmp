@@ -5,10 +5,11 @@
 //   laptop -> ESP32  SUBSCRIBE    "LSUS" + uint64 laptop time, ns since epoch
 //   laptop -> ESP32  UNSUBSCRIBE  "LSUU"
 //   ESP32 -> laptop  STATUS       reply to every SUBSCRIBE (layout below)
-//   laptop -> ESP32  REQUEST      "LSUR" + OBD2 mode + PID: put one OBD2
-//                                 request on the bus (lsu_obd.h, SPEC.md §9)
-//   ESP32 -> laptop  REQUEST_RESULT  "LSUK" + mode + PID + RequestResult,
-//                                 reply to every REQUEST
+//   laptop -> ESP32  REQUEST      "LSUR" + OBD2 mode + 1..6 PIDs: put one
+//                                 OBD2 request on the bus (lsu_obd.h,
+//                                 SPEC.md §9); several PIDs: mode 01 only
+//   ESP32 -> laptop  REQUEST_RESULT  "LSUK" + mode + first PID +
+//                                 RequestResult, reply to every REQUEST
 //   laptop -> ESP32  WATCH        "LSUW" + count + count x (mode, PID): the
 //                                 mode 01 PIDs this client wants polled;
 //                                 resent every kWatchRenewMs, replaces the
@@ -50,7 +51,8 @@ constexpr size_t kSubscribeSize = 12;
 constexpr size_t kUnsubscribeSize = 4;
 constexpr size_t kStatusSize = 40;
 constexpr uint8_t kStatusVersion = 1;
-constexpr size_t kRequestSize = 6;
+constexpr size_t kRequestSize = 6;  // one PID; up to 5 more may follow
+constexpr int kMaxRequestPids = 6;
 constexpr size_t kRequestResultSize = 7;
 constexpr int kMaxWatch = 16;                        // (mode, PID) pairs per WATCH
 constexpr size_t kWatchMaxSize = 5 + 2 * kMaxWatch;  // 37
@@ -155,16 +157,34 @@ inline void encodeStatus(const Status& s, uint8_t* out) {
   put32(out + 36, s.uptimeS);
 }
 
-inline void encodeRequest(uint8_t mode, uint8_t pid, uint8_t* out) {
+// Writes REQUEST for 1..kMaxRequestPids PIDs; returns its size.
+inline size_t encodeRequest(uint8_t mode, const uint8_t* pids, int count, uint8_t* out) {
+  if (count > kMaxRequestPids) count = kMaxRequestPids;
   memcpy(out, kMagicRequest, 4);
   out[4] = mode;
-  out[5] = pid;
+  memcpy(out + 5, pids, count);
+  return 5 + size_t(count);
+}
+
+inline void encodeRequest(uint8_t mode, uint8_t pid, uint8_t* out) {
+  encodeRequest(mode, &pid, 1, out);
+}
+
+// Reads REQUEST into pids[kMaxRequestPids]; false if malformed.
+inline bool decodeRequest(const uint8_t* p, size_t n, uint8_t& mode, uint8_t* pids, int& count) {
+  if (n < kRequestSize || n > 5 + size_t(kMaxRequestPids) || memcmp(p, kMagicRequest, 4) != 0)
+    return false;
+  mode = p[4];
+  count = int(n - 5);
+  memcpy(pids, p + 5, count);
+  return true;
 }
 
 inline bool decodeRequest(const uint8_t* p, size_t n, uint8_t& mode, uint8_t& pid) {
-  if (n != kRequestSize || memcmp(p, kMagicRequest, 4) != 0) return false;
-  mode = p[4];
-  pid = p[5];
+  uint8_t pids[kMaxRequestPids];
+  int count;
+  if (!decodeRequest(p, n, mode, pids, count) || count != 1) return false;
+  pid = pids[0];
   return true;
 }
 

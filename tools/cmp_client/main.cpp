@@ -101,17 +101,39 @@ void printStatusChange(const lsu::Status* old, const lsu::Status& st) {
 }
 
 // "01:0C,09:02" -> {{0x01, 0x0C}, {0x09, 0x02}}. False on a syntax error.
-bool parseObdList(const std::string& s, std::vector<std::pair<uint8_t, uint8_t>>& out) {
+// One --obd entry: a mode and 1..6 PIDs ("01:0C", or "01:0C+0D+0B" for
+// several PIDs in one request).
+struct ObdEntry {
+  uint8_t mode;
+  std::vector<uint8_t> pids;
+};
+
+// "01:0C,01:0D+0B,09:02" -> entries. False on a syntax error.
+bool parseObdList(const std::string& s, std::vector<ObdEntry>& out) {
   size_t start = 0;
   while (start <= s.size()) {
     size_t end = s.find(',', start);
     if (end == std::string::npos) end = s.size();
-    unsigned mode, pid;
+    std::string item = s.substr(start, end - start);
+    size_t colon = item.find(':');
+    if (colon == std::string::npos) return false;
+    ObdEntry e;
+    unsigned v;
     char extra;
-    if (sscanf(s.substr(start, end - start).c_str(), "%x:%x%c", &mode, &pid, &extra) != 2 ||
-        mode > 0xFF || pid > 0xFF)
+    if (sscanf(item.substr(0, colon).c_str(), "%x%c", &v, &extra) != 1 || v > 0xFF) return false;
+    e.mode = uint8_t(v);
+    size_t p = colon + 1;
+    while (p <= item.size()) {
+      size_t plus = item.find('+', p);
+      if (plus == std::string::npos) plus = item.size();
+      if (sscanf(item.substr(p, plus - p).c_str(), "%x%c", &v, &extra) != 1 || v > 0xFF)
+        return false;
+      e.pids.push_back(uint8_t(v));
+      p = plus + 1;
+    }
+    if (e.pids.size() > size_t(lsu::kMaxRequestPids) || (e.pids.size() > 1 && e.mode != 0x01))
       return false;
-    out.emplace_back(uint8_t(mode), uint8_t(pid));
+    out.push_back(e);
     start = end + 1;
   }
   return !out.empty();
@@ -125,7 +147,9 @@ void usage(const char* prog) {
                   "  --quiet     only a summary line every second (and OBD2 answers)\n"
                   "  --obd       OBD2 PIDs, hex MODE:PID, comma separated, e.g.\n"
                   "              01:0C,01:0D,09:02: the ESP32 polls the mode 01 ones as\n"
-                  "              fast as the bus allows; others are requested every 4 s\n"
+                  "              fast as the bus allows; others are requested every 4 s.\n"
+                  "              01:0C+0D+0B: up to 6 mode 01 PIDs in one request,\n"
+                  "              also every 4 s\n"
                   "  --record    also write everything received to a pcap file\n"
                   "              (Wireshark, cmp_replay)\n",
           prog, lsu::kControlPort, lsu::kDataPort);
@@ -137,7 +161,7 @@ int main(int argc, char** argv) {
   std::string host = "10.10.10.10";
   uint16_t port = lsu::kControlPort;
   bool quiet = false;
-  std::vector<std::pair<uint8_t, uint8_t>> requests;
+  std::vector<ObdEntry> requests;
   std::string recordPath;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -190,8 +214,8 @@ int main(int argc, char** argv) {
     perSecond++;
     lastFrameMs = monoMs();
     if (!quiet) printFrame(p);
-    std::string answer = obdDecoder.feed(p.frame, p.dataLength);
-    if (!answer.empty()) printf("= %s\n", answer.c_str());
+    for (const std::string& answer : obdDecoder.feed(p.frame, p.dataLength))
+      printf("= %s\n", answer.c_str());
   };
   cb.onGap = [](unsigned lost) { printf("! sequence gap: %u packet(s) lost\n", lost); };
   cb.onStatus = [&](const lsu::Status& st) {
@@ -238,10 +262,14 @@ int main(int argc, char** argv) {
   int64_t lastReport = monoMs();
   int64_t lastIdle = monoMs();
   int64_t lastFlush = monoMs();
-  std::vector<lsu::WatchEntry> watch;      // mode 01: polled by the ESP32
-  std::vector<lsu::WatchEntry> oneOff;     // the rest: REQUEST each time
-  for (const auto& r : requests)
-    (r.first == 0x01 ? watch : oneOff).push_back({r.first, r.second});
+  std::vector<lsu::WatchEntry> watch;  // single mode 01 PIDs: polled by the ESP32
+  std::vector<ObdEntry> oneOff;        // the rest: REQUEST each time
+  for (const auto& r : requests) {
+    if (r.mode == 0x01 && r.pids.size() == 1)
+      watch.push_back({r.mode, r.pids[0]});
+    else
+      oneOff.push_back(r);
+  }
   if (watch.size() > size_t(lsu::kMaxWatch)) {
     fprintf(stderr, "at most %d mode 01 PIDs\n", lsu::kMaxWatch);
     return 2;
@@ -258,7 +286,7 @@ int main(int argc, char** argv) {
     // Only once subscribed: the ESP32 ignores WATCH / refuses REQUEST otherwise.
     if (!requests.empty() && sub.hasStatus() && sub.reachable() && now >= nextWatchMs) {
       if (!watch.empty()) sub.sendWatch(watch.data(), int(watch.size()));
-      for (const auto& r : oneOff) sub.sendRequest(r.mode, r.pid);
+      for (const auto& r : oneOff) sub.sendRequest(r.mode, r.pids.data(), int(r.pids.size()));
       nextWatchMs = now + lsu::kWatchRenewMs;
     }
     if (quiet && now - lastReport >= 1000) {

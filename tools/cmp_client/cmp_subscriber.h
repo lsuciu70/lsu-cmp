@@ -73,6 +73,8 @@ class CmpSubscriber {
   // outcome comes in onRequestResult, the request and the ECU answers as
   // CAN frames in onFrame. False if not open or the send failed.
   bool sendRequest(uint8_t mode, uint8_t pid);
+  // The same with 1..lsu::kMaxRequestPids PIDs in one request (mode 01).
+  bool sendRequest(uint8_t mode, const uint8_t* pids, int count);
   // Tells the ESP32 which mode 01 PIDs to poll for this client (replaces
   // the previous list; empty stops). Must be resent every lsu::kWatchRenewMs,
   // the ESP32 drops the list lsu::kWatchTimeoutMs after the last one.

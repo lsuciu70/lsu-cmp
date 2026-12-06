@@ -61,6 +61,24 @@ void test_request_round_trip() {
   TEST_ASSERT_FALSE(lsu::decodeRequest(lsu::kMagicSubscribe, 4, mode, pid));
 }
 
+void test_multi_pid_request_round_trip() {
+  const uint8_t pids[] = {0x0C, 0x0D, 0x0B};
+  uint8_t buf[5 + lsu::kMaxRequestPids];
+  size_t n = lsu::encodeRequest(0x01, pids, 3, buf);
+  const uint8_t expected[] = {'L', 'S', 'U', 'R', 0x01, 0x0C, 0x0D, 0x0B};
+  TEST_ASSERT_EQUAL(sizeof(expected), n);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, buf, n);
+  uint8_t mode = 0, out[lsu::kMaxRequestPids];
+  int count = 0;
+  TEST_ASSERT_TRUE(lsu::decodeRequest(buf, n, mode, out, count));
+  TEST_ASSERT_EQUAL(3, count);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(pids, out, 3);
+  uint8_t pid;
+  TEST_ASSERT_FALSE(lsu::decodeRequest(buf, n, mode, pid));  // single-PID reader
+  uint8_t tooLong[13] = {'L', 'S', 'U', 'R', 0x01};
+  TEST_ASSERT_FALSE(lsu::decodeRequest(tooLong, sizeof(tooLong), mode, out, count));
+}
+
 void test_request_result_round_trip() {
   uint8_t buf[lsu::kRequestResultSize];
   lsu::encodeRequestResult(0x09, 0x02, lsu::kRequestBusy, buf);
@@ -104,6 +122,7 @@ int main() {
   RUN_TEST(test_status_round_trip);
   RUN_TEST(test_status_not_confused_with_cmp);
   RUN_TEST(test_request_round_trip);
+  RUN_TEST(test_multi_pid_request_round_trip);
   RUN_TEST(test_request_result_round_trip);
   RUN_TEST(test_watch_round_trip);
   return UNITY_END();

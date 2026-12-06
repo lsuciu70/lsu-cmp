@@ -91,10 +91,13 @@ bool CmpSubscriber::poll(int timeoutMs) {
 }
 
 bool CmpSubscriber::sendRequest(uint8_t mode, uint8_t pid) {
+  return sendRequest(mode, &pid, 1);
+}
+
+bool CmpSubscriber::sendRequest(uint8_t mode, const uint8_t* pids, int count) {
   if (_sock < 0) return false;
-  uint8_t msg[lsu::kRequestSize];
-  lsu::encodeRequest(mode, pid, msg);
-  return sendToEsp(msg, sizeof(msg));
+  uint8_t msg[5 + lsu::kMaxRequestPids];
+  return sendToEsp(msg, lsu::encodeRequest(mode, pids, count, msg));
 }
 
 bool CmpSubscriber::sendWatch(const lsu::WatchEntry* entries, int count) {

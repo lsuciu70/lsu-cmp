@@ -49,6 +49,27 @@ object Obd {
         0x5C to Formula("engine oil temperature", 1, 1.0, -40.0, "°C"),
     )
 
+    /**
+     * Data bytes of a mode 01 PID's answer (SAE J1979), 0 if not known here;
+     * splits a multi-PID answer. Same table as lib/LsuObd/src/lsu_obd.h.
+     */
+    fun mode01DataLength(pid: Int): Int = when {
+        pid % 0x20 == 0 -> 4
+        pid in LEN4 -> 4
+        pid in LEN2 -> 2
+        pid in LEN1 -> 1
+        else -> 0
+    }
+
+    private val LEN4 = setOf(0x01, 0x02, 0x41, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B,
+        0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x4F, 0x50)
+    private val LEN2 = setOf(0x03, 0x0C, 0x10, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+        0x1F, 0x21, 0x22, 0x23, 0x31, 0x32, 0x3C, 0x3D, 0x3E, 0x3F, 0x42, 0x43, 0x44, 0x4D, 0x4E,
+        0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5D, 0x5E)
+    private val LEN1 = setOf(0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F,
+        0x11, 0x12, 0x13, 0x1C, 0x1D, 0x1E, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x33, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x51, 0x52, 0x5A, 0x5B, 0x5C, 0x5F)
+
     fun isResponseId(id: Int, extended: Boolean) =
         !extended && id in FIRST_RESPONSE_ID..LAST_RESPONSE_ID
 }
@@ -61,46 +82,65 @@ class ObdDecoder {
 
     private val pending = HashMap<Int, Pending>()  // by response ID
 
-    /** Feeds one CAN frame; returns the answer it completes, if any. */
-    fun feed(f: CanFrame): ObdValue? {
-        if (!Obd.isResponseId(f.id, f.extended) || f.rtr || f.dataLength < 1) return null
+    /**
+     * Feeds one CAN frame; returns the values of the answer it completes
+     * (several for a multi-PID mode 01 answer), empty otherwise.
+     */
+    fun feed(f: CanFrame): List<ObdValue> {
+        if (!Obd.isResponseId(f.id, f.extended) || f.rtr || f.dataLength < 1) return emptyList()
         val d = f.data
         val n = f.dataLength
         when (u8(d, 0) shr 4) {
             0 -> {  // single frame
                 val len = u8(d, 0) and 0x0F
-                if (len == 0 || len + 1 > n) return null
+                if (len == 0 || len + 1 > n) return emptyList()
                 pending.remove(f.id)
                 return describe(f.id, d.copyOfRange(1, 1 + len))
             }
             1 -> {  // first frame
-                if (n < 2) return null
+                if (n < 2) return emptyList()
                 val p = Pending(((u8(d, 0) and 0x0F) shl 8) or u8(d, 1))
                 for (i in 2 until n) p.data.add(d[i])
                 pending[f.id] = p
-                return null
+                return emptyList()
             }
             2 -> {  // consecutive frame
-                val p = pending[f.id] ?: return null
+                val p = pending[f.id] ?: return emptyList()
                 if ((u8(d, 0) and 0x0F) != p.nextSeq) {  // lost a frame: give up
                     pending.remove(f.id)
-                    return null
+                    return emptyList()
                 }
                 p.nextSeq = (p.nextSeq + 1) and 0x0F
                 for (i in 1 until n) p.data.add(d[i])
-                if (p.data.size < p.length) return null
+                if (p.data.size < p.length) return emptyList()
                 pending.remove(f.id)
                 return describe(f.id, p.data.subList(0, p.length).toByteArray())
             }
-            else -> return null
+            else -> return emptyList()
         }
     }
 
-    private fun describe(ecu: Int, r: ByteArray): ObdValue? {
-        if (r.size < 2 || u8(r, 0) < 0x40 || u8(r, 0) == 0x7F) return null  // negative: skip
+    private fun describe(ecu: Int, r: ByteArray): List<ObdValue> {
+        if (r.size < 2 || u8(r, 0) < 0x40 || u8(r, 0) == 0x7F) return emptyList()  // negative: skip
         val mode = u8(r, 0) - 0x40
-        val pid = u8(r, 1)
-        val v = r.copyOfRange(2, r.size)
+        if (mode != Obd.MODE_CURRENT_DATA) return listOf(value(ecu, mode, u8(r, 1), r.copyOfRange(2, r.size)))
+        // Mode 01: one or more (PID, data) pairs, split by the PIDs' known
+        // lengths; an unknown PID takes the rest.
+        val out = mutableListOf<ObdValue>()
+        var pos = 1
+        while (pos < r.size) {
+            val pid = u8(r, pos)
+            var len = Obd.mode01DataLength(pid)
+            val last = len == 0 || pos + 1 + len >= r.size
+            if (len == 0 || pos + 1 + len > r.size) len = r.size - pos - 1
+            out += value(ecu, mode, pid, r.copyOfRange(pos + 1, pos + 1 + len))
+            if (last) break
+            pos += 1 + len
+        }
+        return out
+    }
+
+    private fun value(ecu: Int, mode: Int, pid: Int, v: ByteArray): ObdValue {
         if (mode == Obd.MODE_CURRENT_DATA) {
             val f = Obd.MODE01[pid]
             if (f != null && v.size >= f.bytes) {
