@@ -108,8 +108,9 @@ int openSocket(in_addr ip, uint16_t port) {
 // recognized by their content, whatever port they came from (the board's
 // ports changed over time, and --data-port / --control-port only choose
 // where this player listens). The client's own messages (SUBSCRIBE,
-// WATCH, REQUEST) are neither, so they are skipped.
-bool loadRecording(const std::string& path, std::vector<Event>& events) {
+// WATCH, REQUEST) are neither, so they are skipped. The last PIDS message
+// of the recording (supported PIDs), if any, goes to `pids`.
+bool loadRecording(const std::string& path, std::vector<Event>& events, std::vector<uint8_t>& pids) {
   PcapReader reader;
   std::string error;
   if (!reader.open(path, &error)) {
@@ -119,6 +120,10 @@ bool loadRecording(const std::string& path, std::vector<Event>& events) {
   UdpRecord r;
   uint64_t first = 0;
   while (reader.next(r)) {
+    if (r.payload.size() >= 4 && memcmp(r.payload.data(), lsu::kMagicPids, 4) == 0) {
+      pids = r.payload;
+      continue;
+    }
     bool isStatus = lsu::isStatus(r.payload.data(), r.payload.size());
     cmp::DecodedCanPacket pkt;
     if (!isStatus && !cmp::decodeCanPacket(r.payload.data(), r.payload.size(), pkt))
@@ -168,7 +173,8 @@ int main(int argc, char** argv) {
   }
 
   std::vector<Event> events;
-  if (!loadRecording(path, events)) return 1;
+  std::vector<uint8_t> recordedPids;
+  if (!loadRecording(path, events, recordedPids)) return 1;
   size_t frames = 0, statuses = 0;
   for (const Event& e : events) (e.isStatus ? statuses : frames)++;
   if (frames == 0) {
@@ -291,7 +297,8 @@ int main(int argc, char** argv) {
     ssize_t n = recvfrom(controlSock, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
     if (n <= 0) continue;
     uint64_t laptopNs;
-    uint8_t mode, pid;
+    uint8_t mode, pids[lsu::kMaxRequestPids];
+    int pidCount;
     char ip[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
     if (lsu::decodeSubscribe(buf, size_t(n), laptopNs)) {
@@ -307,9 +314,13 @@ int main(int argc, char** argv) {
         active = false;
         printf("unsubscribed, paused at %.1f s\n", playNs / 1e9);
       }
-    } else if (lsu::decodeRequest(buf, size_t(n), mode, pid)) {
+    } else if (lsu::isQueryPids(buf, size_t(n))) {
+      // The supported PIDs as recorded; nothing to say without them.
+      if (!recordedPids.empty())
+        sendto(controlSock, recordedPids.data(), recordedPids.size(), 0, (sockaddr*)&from, sizeof(from));
+    } else if (lsu::decodeRequest(buf, size_t(n), mode, pids, pidCount)) {
       uint8_t reply[lsu::kRequestResultSize];
-      lsu::encodeRequestResult(mode, pid, lsu::kRequestTxDisabled, reply);
+      lsu::encodeRequestResult(mode, pids[0], lsu::kRequestTxDisabled, reply);
       sendto(controlSock, reply, sizeof(reply), 0, (sockaddr*)&from, sizeof(from));
     }
   }

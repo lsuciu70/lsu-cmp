@@ -5,3 +5,4 @@ compile_commands.json
 .cache/
 build/
 .claude/settings.local.json
+.claude/settings.json

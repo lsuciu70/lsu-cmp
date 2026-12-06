@@ -17,8 +17,17 @@ object Lsu {
     private val MAGIC_WATCH = "LSUW".toByteArray()
     const val MAX_WATCH = 16
     const val WATCH_RENEW_MS = 4000L  // the board drops a list after 10 s
-    private const val STATUS_SIZE = 40
-    private const val STATUS_VERSION = 1
+    private const val STATUS_SIZE_V1 = 40  // older firmware and recordings
+    private const val STATUS_SIZE = 46
+    private val MAGIC_QUERY_PIDS = "LSUQ".toByteArray()
+    private val MAGIC_PIDS = "LSUP".toByteArray()
+    private const val PIDS_ECU_SIZE = 40
+    const val STATE_UNKNOWN = 0xFF
+
+    /** Bus states (lib/LsuBus/src/lsu_bus.h). */
+    val BUS_STATE_NAMES = listOf(
+        "listening", "silent", "confirmed", "probing", "ready", "not supported", "tx errors",
+    )
     private const val REQUEST_RESULT_SIZE = 7
 
     val CAN_STATE_NAMES = listOf("stopped", "running", "bus-off", "recovering")
@@ -39,8 +48,42 @@ object Lsu {
         val rxMissed: Long,
         val rxOverrun: Long,
         val uptimeS: Long,
+        // Version 2 STATUS; STATE_UNKNOWN / 0 from older firmware.
+        val busState: Int = STATE_UNKNOWN,
+        val idBits: Int = 0,
+        val ecuCount: Int = 0,
+        val discovery: Int = 0,
     ) {
         val canStateName get() = CAN_STATE_NAMES.getOrElse(canState) { "?" }
+        val busStateName get() =
+            if (busState == STATE_UNKNOWN) "unknown" else BUS_STATE_NAMES.getOrElse(busState) { "?" }
+    }
+
+    /** One ECU's supported PIDs (PIDS message); bit 31 of word 0 = PID 01. */
+    class EcuSupport(val id: Int, val mode01: IntArray, val mode09: Int) {
+        fun supports(mode: Int, pid: Int): Boolean = when {
+            pid < 1 -> false
+            mode == 0x01 && pid <= 256 -> mode01[(pid - 1) / 32] and (1 shl (31 - (pid - 1) % 32)) != 0
+            mode == 0x09 && pid <= 32 -> mode09 and (1 shl (31 - (pid - 1))) != 0
+            else -> false
+        }
+
+        /** Data PIDs of mode 01 (not the 20 / 40 / ... bitmaps). */
+        fun mode01Pids(): List<Int> = (1..256).filter { it % 0x20 != 0 && supports(0x01, it) }
+    }
+
+    fun queryPids(): ByteArray = MAGIC_QUERY_PIDS.copyOf()
+
+    /** PIDS: (discovery counter, ECUs), or null if malformed. */
+    fun decodePids(p: ByteArray, n: Int): Pair<Int, List<EcuSupport>>? {
+        if (n < 7 || !startsWith(p, n, MAGIC_PIDS)) return null
+        val count = u8(p, 6)
+        if (count > 8 || n != 7 + count * PIDS_ECU_SIZE) return null
+        val ecus = (0 until count).map { i ->
+            val e = 7 + i * PIDS_ECU_SIZE
+            EcuSupport(u32(p, e).toInt(), IntArray(8) { w -> u32(p, e + 4 + 4 * w).toInt() }, u32(p, e + 36).toInt())
+        }
+        return u16(p, 4) to ecus
     }
 
     data class RequestResult(val mode: Int, val pid: Int, val result: Int) {
@@ -63,8 +106,9 @@ object Lsu {
     }
 
     fun decodeStatus(p: ByteArray, n: Int): Status? {
-        if (n != STATUS_SIZE || !startsWith(p, n, MAGIC_STATUS) || u8(p, 4) != STATUS_VERSION)
-            return null
+        if (!startsWith(p, n, MAGIC_STATUS)) return null
+        val v2 = n == STATUS_SIZE && u8(p, 4) == 2
+        if (!v2 && !(n == STATUS_SIZE_V1 && u8(p, 4) == 1)) return null
         return Status(
             canState = u8(p, 5),
             bitrateKbps = u16(p, 6),
@@ -76,6 +120,10 @@ object Lsu {
             rxMissed = u32(p, 28),
             rxOverrun = u32(p, 32),
             uptimeS = u32(p, 36),
+            busState = if (v2) u8(p, 40) else STATE_UNKNOWN,
+            idBits = if (v2) u8(p, 41) else 0,
+            ecuCount = if (v2) u8(p, 42) else 0,
+            discovery = if (v2) u16(p, 44) else 0,
         )
     }
 

@@ -31,6 +31,7 @@ Target vehicle: VW Golf 7, 2017, 1.6 TDI (MQB platform, Gateway J533). OBD2 pins
 
 - **Mode: normal** (`TWAI_MODE_NORMAL` in ESP-IDF, build flag `CAN_ACK=1`, the default). The firmware transmits only the frames of §9; the controller ACKs every valid frame and sends error frames on errors. Originally listen-only (`TWAI_MODE_LISTEN_ONLY`, now `CAN_ACK=0`) was mandatory; the first in-car test (2026-10-17) showed why that is not enough on the Golf 7 OBD2 bus: with ignition on, one node sends ID `0x17F00010` (extended, data `20 10 00 00 00 00 00 00`), nobody ACKs it, so it is retransmitted back to back at 100% bus load. A listen-only node only ever sees that retransmission. With ACKs (second test, same day) the same frame comes once every ~500 ms and nothing else is on the bus, engine running or not. Normal mode is only safe at the correct bitrate: a wrong one makes this node send error frames on the live bus.
 - **Baud rate: 500 kbit/s** as the first test (ISO 15765-4 standard for most post-2008 diagnostic buses). If massive bit/frame errors show up, try 250 kbit/s.
+- **Since 2026-12 (§10):** bitrate and mode are found at run time: listen-only first, normal mode only once clean frames confirm the bitrate, requests only when a client asks.
 - Classic CAN only (2.0A/B), no CAN-FD: neither the transceiver (SN65HVD230) nor the ESP32-C3 TWAI supports CAN-FD.
 - We accept both 11-bit and 29-bit IDs (open filter, no masking on reception, at least during the initial test/traffic exploration phase).
 
@@ -143,3 +144,16 @@ The OBD2 bus of the target vehicle carries no vehicle data by itself (in-car tes
 Full discovery (2026-12-06): `01 60` adds 67 69 77 78 and `01 80` adds 8B; `01 A0` and above are not supported. `09 00` lists 02 (VIN), 04 (calibration ID `04L056GT3757BEAD`), 06 (CVN), 0A (ECU name `ECM-EngineControl`), 0B (in-use performance tracking). All 32 mode 01 PIDs answered; still only the engine ECU (`0x7E8`). A 7-minute drive recorded rail pressure (01 23) 265-1600 bar, exhaust gas temperature sensor 1 (01 78) 150-655 °C, MAP 57-203 kPa, accelerator pedal 15 % at rest, MIL off and 0 DTCs (01 01), and rpm up to 2584 while driving (~2500 is the limit parked).
 
 Verified in the car (2026-10-17): only the engine ECU answers (`0x7E8`), in 3–6 ms, padding its answers with `0xAA`. Supported mode 01 PIDs: 01 04 05 0B 0C 0D 0F 10 11 13 1C 1F 20 21 23 24 25 30 31 33 40 41 42 45 46 49 4A 4C 4F 60. The VIN (09 02) arrives as first frame + 2 consecutive frames after our flow control. With the laptop asking every 100 ms, about 30% of the requests were refused as busy: WiFi jitter brings some REQUESTs closer than 50 ms.
+
+## 10. Any car: bus detection and discovery
+
+Goal: plug the board into an unknown car's OBD2 port without risk. Definitions shared by firmware and tests: `lib/LsuBus/src/lsu_bus.h`; TWAI access behind one lock in `src/can_driver.*` (bitrate and mode change at run time).
+
+- **Listen first.** Listen-only at 500 kbit/s for `bus::kListenMs` (2 s), judged by `bus::judgeListen(frames, errors)`: clean (frames, errors rare) / errors (3+ and at least 10 % of the frames: a wrong bitrate, or CAN-FD frames among classic ones) / quiet. Errors -> 250 kbit/s; errors at both -> **not supported**, passive until restart. Quiet -> **silent**, listening goes on.
+- **Confirmed** (clean frames): normal mode, so the board ACKs (§3), without sending any frame of its own.
+- **Probing only on demand:** when a client has a WATCH or a REQUEST, the board sends `01 00` on `0x7DF`. On a silent bus 500 kbit/s is assumed, so until an ECU answers the bitrate counts as unconfirmed: 3 bus errors, or no client for `kWatchTimeoutMs`, put it back to listen-only. Without clients nothing goes on the bus.
+- **Ready** at the first ECU answer (11-bit IDs). From then on, `bus::kTxErrorLimit` (8) bus errors within `bus::kTxErrorWindowMs` (2 s) after our own frames -> **tx errors**, listen-only until restart.
+- **Discovery** (per responding ECU, `bus::EcuPids`): `01 00`, then each next bitmap `01 20 / 40 / ...` while its last bit is set, then `09 00`; one step per `kDiscoveryIntervalMs` (100 ms), a step unanswered `kDiscoveryAttempts` (3) times while the ECUs answer other requests is skipped. The answers are single frames, read by the capture task. Watched PIDs no ECU supports are dropped.
+- **Protocol:** STATUS version 2 adds bus state, ID size, ECU count and a discovery counter (version 1 still decodes). QUERY_PIDS `"LSUQ"` / PIDS `"LSUP"`: per ECU the response ID and the mode 01 (256 bits) and mode 09 (32 bits) bitmaps; clients ask again whenever the counter in STATUS changes.
+
+Not covered yet: 29-bit IDs (`0x18DB33F1` / `0x18DAF1xx`), which the first plan included; and only the Golf's case (500 kbit/s, 11-bit, silent with ignition off, a periodic `0x17F00010` with ignition on) is known from a real car. The 250 kbit/s and CAN-FD paths follow the standard but are untested.

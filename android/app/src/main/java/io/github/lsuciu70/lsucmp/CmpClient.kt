@@ -45,6 +45,8 @@ class CmpClient(private val scope: CoroutineScope) {
         val log: List<String> = emptyList(),
         /** An ECU answered within the last CAR_SILENT_MS (ignition on). */
         val carAnswering: Boolean = false,
+        /** What the car's ECUs support (PIDS from the board); empty until known. */
+        val supported: List<Lsu.EcuSupport> = emptyList(),
     )
 
     private val _state = MutableStateFlow(State())
@@ -105,6 +107,8 @@ class CmpClient(private val scope: CoroutineScope) {
         var nextRequest = 0L
         var lastStatus = System.currentTimeMillis()
         var lastAnswer = 0L
+        var pidsDiscovery = -1      // discovery counter of the PIDS we hold
+        var pidsQueried = 0L
         var lastFlush = 0L
         var localIp = ByteArray(4)  // this phone's address toward the board, for the pcap
         var expectedSeq = -1
@@ -184,10 +188,24 @@ class CmpClient(private val scope: CoroutineScope) {
                         log("CAN ${old.status.canStateName} -> ${st.canStateName}")
                     if (old.status != null && !restarted && st.busErrors > old.status.busErrors)
                         log("CAN bus errors: ${st.busErrors}")
+                    if (st.busState != (old.status?.busState ?: -1) && st.busState != Lsu.STATE_UNKNOWN)
+                        log("bus ${st.busStateName}, ${st.bitrateKbps} kbit/s")
+                    // New supported PIDs on the board: ask, at most once a second.
+                    val nowMs = System.currentTimeMillis()
+                    if (st.ecuCount > 0 && st.discovery != pidsDiscovery && nowMs - pidsQueried >= 1000) {
+                        send(Lsu.queryPids(), from)
+                        pidsQueried = nowMs
+                    }
                     _state.update {
                         val base = if (restarted) it.copy(frames = 0, lost = 0, refused = 0, lastRefusal = null) else it
                         base.copy(phase = Phase.CONNECTED, esp = from.hostAddress, status = st, error = null)
                     }
+                }
+                Lsu.decodePids(buf, n)?.let { (discovery, ecus) ->
+                    if (discovery != pidsDiscovery)
+                        ecus.forEach { log("ECU %03X: %d PIDs supported".format(it.id, it.mode01Pids().size)) }
+                    pidsDiscovery = discovery
+                    _state.update { it.copy(supported = ecus) }
                 }
                 Lsu.decodeRequestResult(buf, n)?.let { r ->
                     // The board forgot us (restart, or no SUBSCRIBE for 5 s):

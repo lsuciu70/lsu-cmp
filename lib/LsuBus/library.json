@@ -1,0 +1,6 @@
+{
+  "name": "LsuBus",
+  "version": "0.1.0",
+  "description": "CAN bus detection (bitrate, safety) and supported OBD2 PIDs per ECU for the lsu-cmp ESP32",
+  "platforms": "*"
+}

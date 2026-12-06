@@ -15,6 +15,14 @@
 //                                 resent every kWatchRenewMs, replaces the
 //                                 client's previous list, no reply
 //
+//   laptop -> ESP32  QUERY_PIDS   "LSUQ": ask for the supported PIDs
+//   ESP32 -> laptop  PIDS         "LSUP" + discovery counter + per ECU:
+//                                 its supported mode 01 / 09 PIDs (below),
+//                                 reply to QUERY_PIDS
+//
+// A client asks again whenever STATUS shows a discovery counter different
+// from the one of the PIDS it holds (SPEC.md §10).
+//
 // REQUEST is for one-off requests (e.g. the VIN). For live values a client
 // sends WATCH instead: the ESP32 polls the union of all clients' lists on
 // the bus itself, at its own steady rate, and drops a client's list
@@ -46,11 +54,14 @@ constexpr uint8_t kMagicStatus[4] = {'L', 'S', 'U', 'A'};
 constexpr uint8_t kMagicRequest[4] = {'L', 'S', 'U', 'R'};
 constexpr uint8_t kMagicRequestResult[4] = {'L', 'S', 'U', 'K'};
 constexpr uint8_t kMagicWatch[4] = {'L', 'S', 'U', 'W'};
+constexpr uint8_t kMagicQueryPids[4] = {'L', 'S', 'U', 'Q'};
+constexpr uint8_t kMagicPids[4] = {'L', 'S', 'U', 'P'};
 
 constexpr size_t kSubscribeSize = 12;
 constexpr size_t kUnsubscribeSize = 4;
-constexpr size_t kStatusSize = 40;
-constexpr uint8_t kStatusVersion = 1;
+constexpr size_t kStatusSizeV1 = 40;  // until 2026-12: no bus detection fields
+constexpr size_t kStatusSize = 46;
+constexpr uint8_t kStatusVersion = 2;
 constexpr size_t kRequestSize = 6;  // one PID; up to 5 more may follow
 constexpr int kMaxRequestPids = 6;
 constexpr size_t kRequestResultSize = 7;
@@ -95,6 +106,16 @@ inline const char* canStateName(uint8_t s) {
 //  28  4  TWAI frames missed (driver RX queue full)
 //  32  4  TWAI frames lost to RX FIFO overrun
 //  36  4  uptime, s
+//  --- version 2 ---
+//  40  1  bus state (bus::State, lsu_bus.h)
+//  41  1  CAN ID size of the OBD2 requests: 11, 29, 0 = not known yet
+//  42  1  ECUs that answered
+//  43  1  reserved (0)
+//  44  2  discovery counter: changes whenever the supported PIDs change
+// A version 1 STATUS (older firmware, recordings) decodes with these as 0
+// and busState as kStateUnknown.
+constexpr uint8_t kStateUnknown = 0xFF;
+
 struct Status {
   uint8_t canState;
   uint16_t bitrateKbps;
@@ -106,6 +127,10 @@ struct Status {
   uint32_t rxMissed;
   uint32_t rxOverrun;
   uint32_t uptimeS;
+  uint8_t busState = kStateUnknown;
+  uint8_t idBits = 0;
+  uint8_t ecuCount = 0;
+  uint16_t discovery = 0;
 };
 
 namespace detail {
@@ -155,6 +180,11 @@ inline void encodeStatus(const Status& s, uint8_t* out) {
   put32(out + 28, s.rxMissed);
   put32(out + 32, s.rxOverrun);
   put32(out + 36, s.uptimeS);
+  out[40] = s.busState;
+  out[41] = s.idBits;
+  out[42] = s.ecuCount;
+  out[43] = 0;
+  put16(out + 44, s.discovery);
 }
 
 // Writes REQUEST for 1..kMaxRequestPids PIDs; returns its size.
@@ -235,7 +265,10 @@ inline bool isStatus(const uint8_t* p, size_t n) {
 
 inline bool decodeStatus(const uint8_t* p, size_t n, Status& s) {
   using namespace detail;
-  if (n != kStatusSize || !isStatus(p, n) || p[4] != kStatusVersion) return false;
+  if (!isStatus(p, n)) return false;
+  bool v1 = n == kStatusSizeV1 && p[4] == 1;
+  bool v2 = n == kStatusSize && p[4] == kStatusVersion;
+  if (!v1 && !v2) return false;
   s.canState = p[5];
   s.bitrateKbps = get16(p + 6);
   s.canRx = get32(p + 8);
@@ -246,6 +279,65 @@ inline bool decodeStatus(const uint8_t* p, size_t n, Status& s) {
   s.rxMissed = get32(p + 28);
   s.rxOverrun = get32(p + 32);
   s.uptimeS = get32(p + 36);
+  s.busState = v2 ? p[40] : kStateUnknown;
+  s.idBits = v2 ? p[41] : 0;
+  s.ecuCount = v2 ? p[42] : 0;
+  s.discovery = v2 ? get16(p + 44) : 0;
+  return true;
+}
+
+// --- Supported PIDs (PIDS, reply to QUERY_PIDS) ---
+// PIDS layout:
+//   0  4  "LSUP"
+//   4  2  discovery counter (as in STATUS)
+//   6  1  number of ECUs, n <= kMaxEcus
+//   then n times (40 bytes):
+//      4  response CAN ID (e.g. 0x7E8)
+//     32  mode 01 PIDs 0x01..0x100, big-endian bitmap, bit 31 of the first
+//         word = PID 01 (the layout of the 01 00 / 20 / ... answers)
+//      4  mode 09 PIDs 0x01..0x20, same layout
+constexpr int kMaxEcus = 8;
+constexpr size_t kPidsEcuSize = 40;
+constexpr size_t kPidsMaxSize = 7 + kMaxEcus * kPidsEcuSize;
+
+struct EcuSupport {
+  uint32_t id;
+  uint32_t mode01[8];
+  uint32_t mode09;
+};
+
+inline bool isQueryPids(const uint8_t* p, size_t n) {
+  return n == 4 && memcmp(p, kMagicQueryPids, 4) == 0;
+}
+
+inline size_t encodePids(uint16_t discovery, const EcuSupport* ecus, int count, uint8_t* out) {
+  using namespace detail;
+  if (count > kMaxEcus) count = kMaxEcus;
+  memcpy(out, kMagicPids, 4);
+  put16(out + 4, discovery);
+  out[6] = uint8_t(count);
+  uint8_t* e = out + 7;
+  for (int i = 0; i < count; i++, e += kPidsEcuSize) {
+    put32(e, ecus[i].id);
+    for (int w = 0; w < 8; w++) put32(e + 4 + 4 * w, ecus[i].mode01[w]);
+    put32(e + 36, ecus[i].mode09);
+  }
+  return 7 + size_t(count) * kPidsEcuSize;
+}
+
+// Reads PIDS into ecus[kMaxEcus]; false if malformed.
+inline bool decodePids(const uint8_t* p, size_t n, uint16_t& discovery, EcuSupport* ecus, int& count) {
+  using namespace detail;
+  if (n < 7 || memcmp(p, kMagicPids, 4) != 0) return false;
+  count = p[6];
+  if (count > kMaxEcus || n != 7 + size_t(count) * kPidsEcuSize) return false;
+  discovery = get16(p + 4);
+  const uint8_t* e = p + 7;
+  for (int i = 0; i < count; i++, e += kPidsEcuSize) {
+    ecus[i].id = get32(e);
+    for (int w = 0; w < 8; w++) ecus[i].mode01[w] = get32(e + 4 + 4 * w);
+    ecus[i].mode09 = get32(e + 36);
+  }
   return true;
 }
 

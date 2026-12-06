@@ -49,7 +49,7 @@ Things to keep in mind (not yet measured or verified):
 | Decision | Choice |
 |---|---|
 | Toolchain | PlatformIO, Arduino framework; TWAI through ESP-IDF's `driver/twai.h` |
-| TWAI mode | normal (`CAN_ACK=1`): ACKs frames, transmits only OBD2 requests and their flow control; `CAN_ACK=0` = listen-only, no requests |
+| TWAI mode | found at run time (SPEC.md §10): listen-only until clean frames confirm 500 or 250 kbit/s, then normal (ACK); OBD2 requests only when a client asks; `CAN_ACK=0` = listen-only for good |
 | deviceId / streamId | 1 / 1, chosen locally, **not** from an official ASAM registry |
 | UDP ports | 12670 (data: CMP only) and 12671 (control: own protocol), arbitrary, **not** IANA-registered |
 | Destination | subscription model: clients subscribe to the ESP32, which sends unicast to each subscriber (up to 4 at once) |
@@ -72,7 +72,9 @@ as malformed CMP packets.
 |---|---|---|
 | SUBSCRIBE | laptop → ESP32 | `"LSUS"` + uint64 laptop time, ns since the Unix epoch (12 bytes) |
 | UNSUBSCRIBE | laptop → ESP32 | `"LSUU"` (4 bytes) |
-| STATUS | ESP32 → laptop | `"LSUA"` + version + CAN state and counters (40 bytes), reply to every SUBSCRIBE |
+| STATUS | ESP32 → laptop | `"LSUA"` + version 2 + CAN state and counters + bus state, ID size, ECU count, discovery counter (46 bytes), reply to every SUBSCRIBE; version 1 (40 bytes, older firmware and recordings) still decodes |
+| QUERY_PIDS | laptop → ESP32 | `"LSUQ"`: ask for the supported PIDs |
+| PIDS | ESP32 → laptop | `"LSUP"` + discovery counter + per ECU: response ID, mode 01 and 09 PID bitmaps (7 + 40 per ECU bytes) |
 | REQUEST | laptop → ESP32 | `"LSUR"` + OBD2 mode + 1–6 PIDs (6–11 bytes; several PIDs: mode 01 only): put one OBD2 request on the bus |
 | REQUEST_RESULT | ESP32 → laptop | `"LSUK"` + mode + PID + result (7 bytes), reply to every REQUEST |
 | WATCH | laptop → ESP32 | `"LSUW"` + count + count × (mode, PID), up to 16: the mode 01 PIDs to poll for this client; resent every 4 s, replaces the previous list, no reply |
@@ -95,6 +97,32 @@ as malformed CMP packets.
   frames received, packets sent, frames dropped (full queues, overrun), UDP
   send errors, bus errors and uptime. This lets the client tell an
   unreachable ESP32 from a silent bus.
+
+## Any car: bus detection (SPEC.md §10)
+
+The board transmits nothing until it has evidence that it is safe:
+
+1. At boot it only listens (listen-only), 2 s at 500 kbit/s: clean frames
+   confirm the bitrate; only errors -> 2 s at 250 kbit/s; errors at both ->
+   **not supported** (CAN-FD or another bus): passive until it restarts.
+   Silence (e.g. ignition off) -> keeps listening.
+2. Bitrate confirmed: normal mode, so it ACKs (the Golf needs it), still no
+   frame of its own.
+3. Only when a client asks for data (WATCH or REQUEST): probe `01 00`
+   (11-bit IDs). On a silent bus 500 kbit/s is assumed; until an ECU
+   answers, any bus errors or the client leaving put it back in
+   listen-only. Bus errors right after its own requests (8 within 2 s):
+   listen-only until restart.
+4. First answer: discovery, per ECU: `01 00 / 20 / 40 ...` as far as the
+   bitmaps go, then `09 00`. Watched PIDs the car does not support are
+   dropped. Clients get the result as PIDS (they ask whenever STATUS shows a
+   new discovery counter); `cmp_client` prints it, the app logs the count.
+
+States in STATUS and the log (`[bus] ...`): listening, silent, confirmed,
+probing, ready, not supported, tx errors. Only the Golf's case (500 kbit/s,
+11-bit IDs) has been seen on a real car; 250 kbit/s and the CAN-FD verdict
+are written to the standard but untested, and 29-bit IDs are not handled
+yet.
 
 ## OBD2 requests (SPEC.md §9)
 
@@ -261,8 +289,8 @@ network change on the TCP log too (`[net] lost '...'`, `[net] connected to
 '...', IP ...`). Every 5 s the log prints
 the statistics: frames received, dropped and sent, send errors, the TWAI
 counters (`bus_err`) and the OBD2 requests, flow controls and transmit
-errors. If `bus_err` grows a lot, try 250 kbit/s:
-`build_flags = -DCAN_BITRATE_KBPS=250`.
+errors, the bus state and bitrate, the ECUs found and the discovery
+counter. The bus detection logs each step (`[bus] ...`, `[can] TWAI ...`).
 
 ## Test client and base for later clients
 

@@ -42,7 +42,10 @@ class CmpSubscriber {
     std::function<void()> onReachable;
     // REQUEST_RESULT: the ESP32's answer to sendRequest().
     std::function<void(uint8_t mode, uint8_t pid, uint8_t result)> onRequestResult;
-    // Neither a CMP CAN packet nor a valid STATUS or REQUEST_RESULT.
+    // PIDS: the PIDs the car's ECUs support (SPEC.md §10). Asked for
+    // automatically whenever STATUS shows a new discovery counter.
+    std::function<void(const lsu::EcuSupport* ecus, int count)> onPids;
+    // Neither a CMP CAN packet nor a valid STATUS, REQUEST_RESULT or PIDS.
     std::function<void(const uint8_t* data, size_t size)> onUnknownPacket;
   };
 
@@ -110,4 +113,6 @@ class CmpSubscriber {
   bool _haveSeq = false;
   uint16_t _expectedSeq = 0;
   Counters _counters;
+  int32_t _pidsDiscovery = -1;  // discovery counter of the PIDS received, -1 none
+  int64_t _pidsQueriedMs = 0;
 };

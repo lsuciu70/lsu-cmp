@@ -17,7 +17,8 @@ add_library(cmp_subscriber STATIC
 target_include_directories(cmp_subscriber PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${FIRMWARE_LIB_DIR}/CmpCodec/src
-  ${FIRMWARE_LIB_DIR}/LsuProtocol/src)
+  ${FIRMWARE_LIB_DIR}/LsuProtocol/src
+  ${FIRMWARE_LIB_DIR}/LsuBus/src)
 target_compile_options(cmp_subscriber PRIVATE -Wall -Wextra)
 
 # Recording and playback (pcap), shared by the client and the player.
