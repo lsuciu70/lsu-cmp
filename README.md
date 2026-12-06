@@ -100,6 +100,10 @@ as malformed CMP packets.
 
 ## Any car: bus detection (SPEC.md §10)
 
+There is no car-specific code: every car, the Golf 7 included, goes
+through the same detection, discovery and requests. The Golf appears in
+these documents only as the first car the board was tested on.
+
 The board transmits nothing until it has evidence that it is safe:
 
 1. At boot it only listens (listen-only), 2 s at 500 kbit/s: clean frames

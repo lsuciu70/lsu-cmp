@@ -147,7 +147,7 @@ Verified in the car (2026-10-17): only the engine ECU answers (`0x7E8`), in 3–
 
 ## 10. Any car: bus detection and discovery
 
-Goal: plug the board into an unknown car's OBD2 port without risk. Definitions shared by firmware and tests: `lib/LsuBus/src/lsu_bus.h`; TWAI access behind one lock in `src/can_driver.*` (bitrate and mode change at run time).
+Goal: plug the board into an unknown car's OBD2 port without risk. Principle: there is no car-specific behaviour anywhere (firmware, app, protocol); every car, the Golf 7 included, is just "a car" and goes through the same steps. Car names in this document only record what a tested car did. Definitions shared by firmware and tests: `lib/LsuBus/src/lsu_bus.h`; TWAI access behind one lock in `src/can_driver.*` (bitrate and mode change at run time).
 
 - **Listen first.** Listen-only at 500 kbit/s for `bus::kListenMs` (2 s), judged by `bus::judgeListen(frames, errors)`: clean (frames, errors rare) / errors (3+ and at least 10 % of the frames: a wrong bitrate, or CAN-FD frames among classic ones) / quiet. Errors -> 250 kbit/s; errors at both -> **not supported**, passive until restart. Quiet -> **silent**, listening goes on.
 - **Confirmed** (clean frames): normal mode, so the board ACKs (§3), without sending any frame of its own.
