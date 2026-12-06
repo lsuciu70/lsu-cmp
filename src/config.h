@@ -65,6 +65,15 @@ constexpr int kRequestQueueLen = 8;
 // requests/s into a sleeping bus. Full rate again at the first answer.
 constexpr uint32_t kEcuSilentMs = 2000;
 constexpr uint32_t kSlowPollMs = 1000;
+// Watched PIDs go up to obd::kMaxPidsPerRequest per request (SAE J1979).
+// Until a multi-PID answer proves the car supports it, each grouped
+// request is checked: an answer with 2+ values confirms grouping; after
+// kGroupFailuresMax grouped requests in a row answered with at most one
+// value (or not at all while the ECUs are talking), the board falls back
+// to one PID per request until it restarts. A grouped request counts as
+// unanswered after kGroupAnswerMs.
+constexpr int kGroupFailuresMax = 3;
+constexpr uint32_t kGroupAnswerMs = 100;
 // A first frame on 0x7E8..0x7EF gets a flow control only this long after
 // our last request, so we never answer for another tester on the bus.
 constexpr uint32_t kFlowControlWindowMs = 1000;

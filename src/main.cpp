@@ -11,7 +11,8 @@
 //              control port, replies STATUS / REQUEST_RESULT; queues
 //              one-off OBD2 requests, keeps each client's watched PIDs
 //   requests - every 20 ms puts one OBD2 request on the bus: a queued
-//              one-off, else the next watched PID (SPEC.md §9)
+//              one-off, else the next group of up to 6 watched PIDs
+//              (SPEC.md §9)
 //   loop()   - LsuWifi web UI, ArduinoOTA, TCP log client and a periodic
 //              stats log (net_log.h: USB serial + TCP port kLogTcpPort)
 //
@@ -103,6 +104,30 @@ int requestHead = 0, requestCount = 0;
 std::atomic<uint32_t> lastAnswerMs{0};
 volatile int statWatched = 0;     // PIDs in the watched list
 volatile bool statSlowPoll = true;
+
+// Grouping of watched PIDs (config.h, kGroupFailuresMax).
+enum GroupState : int { kGroupUnknown, kGroupOk, kGroupOff };
+std::atomic<int> groupState{kGroupUnknown};
+// A grouped request waiting for its check: captureTask records the most
+// values seen in one answer since it was sent.
+std::atomic<bool> groupPending{false};
+std::atomic<int> groupBestAnswer{0};
+
+const char* groupStateName(int s) {
+  return s == kGroupOk ? "on" : s == kGroupOff ? "off" : "?";
+}
+
+// Reassembles the answers of each response ID (0x7E8..0x7EF) while a
+// grouped request is being checked; captureTask only.
+obd::IsoTpRx answerRx[8];
+
+void checkGroupAnswer(const twai_message_t& msg) {
+  if (!groupPending || !obd::isResponseId(msg.identifier, msg.extd)) return;
+  obd::IsoTpRx& rx = answerRx[msg.identifier - 0x7E8];
+  if (!rx.feed(msg.data, msg.data_length_code)) return;
+  int values = obd::countMode01Values(rx.data(), rx.length());
+  if (values > groupBestAnswer) groupBestAnswer = values;
+}
 
 // esp_timer ms of the last OBD2 request put on the bus, 0 = none yet.
 std::atomic<uint32_t> lastRequestMs{0};
@@ -318,17 +343,36 @@ void sendRequest(uint8_t mode, const uint8_t* pids, int count) {
   if (transmit(obd::kFunctionalRequestId, data)) statObdRequests++;
 }
 
+// Ends the check of a grouped request once answered or timed out, and
+// settles the grouping state (config.h).
+void settleGroupCheck(uint32_t now, uint32_t sentMs, bool ecuTalking, int& failures) {
+  int best = groupBestAnswer;
+  if (best < 2 && now - sentMs < kGroupAnswerMs) return;  // give it time
+  groupPending = false;
+  if (best >= 2) {
+    groupState = kGroupOk;
+    netLog.printf("[obd] grouped requests answered (%d values), grouping on\n", best);
+  } else if (ecuTalking && ++failures >= kGroupFailuresMax) {
+    groupState = kGroupOff;
+    netLog.print("[obd] grouped requests not answered, one PID per request\n");
+  }
+}
+
 // Every kMinRequestIntervalMs: a queued one-off request if any, otherwise
-// the next watched PID (slowly while the ECUs are silent).
+// the next group of watched PIDs (slowly while the ECUs are silent).
 void requestTask(void*) {
   lsu::WatchEntry watched[kMaxSubscribers * lsu::kMaxWatch];
+  uint8_t pids[kMaxSubscribers * lsu::kMaxWatch];
   int next = 0;
   uint32_t lastPollMs = 0;
+  uint32_t groupSentMs = 0;
+  int groupFailures = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(kMinRequestIntervalMs));
     uint32_t now = nowMs();
     uint32_t answer = lastAnswerMs;
     bool slow = answer == 0 || now - answer > kEcuSilentMs;
+    if (groupPending) settleGroupCheck(now, groupSentMs, !slow, groupFailures);
     int n = watchedPids(watched);
     if (n > 0 && slow != statSlowPoll)
       netLog.printf(slow ? "[obd] no answers, polling slowly\n" : "[obd] answers, polling at full rate\n");
@@ -339,8 +383,17 @@ void requestTask(void*) {
     if (popRequest(r)) {
       sendRequest(r.mode, r.pids, r.count);
     } else if (n > 0 && (!slow || now - lastPollMs >= kSlowPollMs)) {
-      const lsu::WatchEntry& w = watched[next++ % n];
-      sendRequest(w.mode, &w.pid, 1);
+      for (int i = 0; i < n; i++) pids[i] = watched[i].pid;  // all mode 01
+      int max = groupState == kGroupOff ? 1 : obd::kMaxPidsPerRequest;
+      uint8_t group[obd::kMaxPidsPerRequest];
+      int count = obd::nextPidGroup(pids, n, next % n, max, group);
+      next = (next + count) % n;
+      if (count >= 2 && groupState == kGroupUnknown && !groupPending) {
+        groupBestAnswer = 0;
+        groupPending = true;
+        groupSentMs = now;
+      }
+      sendRequest(obd::kModeCurrentData, group, count);
       lastPollMs = now;
     }
   }
@@ -355,6 +408,7 @@ void captureTask(void*) {
     statRx++;
     if (obd::isResponseId(msg.identifier, msg.extd)) lastAnswerMs = nowMs() | 1;
     maybeSendFlowControl(msg);
+    checkGroupAnswer(msg);
     if (!anySubscriber()) {
       statNoSubscriber++;
       continue;
@@ -522,7 +576,7 @@ void logStats() {
   netLog.printf(
       "[stats] can=%s rx=%lu no_sub=%lu q_full=%lu sent=%lu send_err=%lu | "
       "twai missed=%lu overrun=%lu bus_err=%lu | obd req=%lu busy=%lu fc=%lu tx_err=%lu "
-      "watch=%d%s | "
+      "watch=%d%s group=%s | "
       "sub=%s\n",
       lsu::canStateName(st.canState), (unsigned long)st.canRx,
       (unsigned long)statNoSubscriber, (unsigned long)st.queueFull,
@@ -530,7 +584,7 @@ void logStats() {
       (unsigned long)st.rxMissed, (unsigned long)st.rxOverrun,
       (unsigned long)st.busErrors, (unsigned long)statObdRequests, (unsigned long)statObdBusy,
       (unsigned long)statFlowControls, (unsigned long)statTxErr, statWatched,
-      statWatched ? (statSlowPoll ? " slow" : " fast") : "", ip);
+      statWatched ? (statSlowPoll ? " slow" : " fast") : "", groupStateName(groupState), ip);
 }
 
 // Since we transmit, the controller can end up bus-off (e.g. requests with
