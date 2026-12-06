@@ -160,12 +160,12 @@ the internal queue.
 
 ## Usage
 
-1. Build and upload over WiFi (OTA, to 192.168.100.240 by default):
+1. Build and upload over WiFi (OTA, to 192.168.100.140 by default):
    `pio run -t upload`. In AP mode: `--upload-port 10.10.10.10`. Over USB
    (first flash or recovery): `pio run -e usb -t upload`. CMP streaming
    stops while an OTA update is in progress.
 2. At home the board connects as a station to the saved router (DHCP
-   reservation 192.168.100.240). Where no saved network is in range it
+   reservation 192.168.100.140). Where no saved network is in range it
    starts the `lsu-cmp` AP. Connect the laptop to it; more networks can be
    added at `http://10.10.10.10` (see [README-WIFI.md](README-WIFI.md)).
 
@@ -179,7 +179,7 @@ the internal queue.
 3. On the laptop, the C++ test client (Linux):
    ```
    cmake -S tools/cmp_client -B tools/cmp_client/build && cmake --build tools/cmp_client/build
-   tools/cmp_client/build/cmp_client 192.168.100.240
+   tools/cmp_client/build/cmp_client 192.168.100.140
    ```
    Without an IP it uses `10.10.10.10` (AP mode); `--quiet` prints only
    frames/s, losses and the CAN state. It prints every CAN frame (capture
@@ -207,7 +207,7 @@ the internal queue.
 ## Recording and playback
 
 ```
-tools/cmp_client/build/cmp_client 192.168.100.240 --obd 01:0C,01:0D --record drive.pcap
+tools/cmp_client/build/cmp_client 192.168.100.140 --obd 01:0C,01:0D --record drive.pcap
 tools/cmp_client/build/cmp_replay drive.pcap [--speed 4] [--loop]
 tools/cmp_client/build/cmp_client 127.0.0.1
 ```
@@ -236,7 +236,7 @@ and STATUS datagrams it finds, recognized by content and not by port;
 `--data-port` / `--control-port` only choose where it listens, so two
 players can run side by side.
 
-Log: `pio device monitor` over WiFi (TCP port 23, 192.168.100.240 by
+Log: `pio device monitor` over WiFi (TCP port 23, 192.168.100.140 by
 default; in AP mode `--port socket://10.10.10.10:23`), or
 `pio device monitor -e usb` over USB. A TCP client gets the last 4 KB of log
 on connect (including the boot messages); one TCP client at a time, no

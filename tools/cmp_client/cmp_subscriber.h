@@ -4,7 +4,7 @@
 //
 // Typical use:
 //   CmpSubscriber sub(callbacks);
-//   if (!sub.open("192.168.100.240", lsu::kControlPort, &err)) ...
+//   if (!sub.open("192.168.100.140", lsu::kControlPort, &err)) ...
 //   while (running) sub.poll(100);
 //   sub.sendRequest(0x01, 0x0C);  // optional: OBD2 request, see below
 //   sub.close();  // sends UNSUBSCRIBE (also done by the destructor)
