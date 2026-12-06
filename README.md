@@ -104,8 +104,15 @@ as malformed CMP packets.
   why; nothing goes on the bus.
 - **Live values: WATCH.** A client says once every 4 s which mode 01 PIDs
   it wants; the board polls the union of all clients' lists itself, round
-  robin, one request every 20 ms (each of 8 PIDs about every 0.16 s), and
-  every answer reaches every subscriber. A client's list is dropped 10 s
+  robin, one request every 20 ms, up to 6 PIDs per request, and every
+  answer reaches every subscriber. Only PIDs whose answer length is known
+  are grouped; others go alone. The first multi-value answer confirms
+  grouping (stats `group=on`); after 3 grouped requests in a row answered
+  with at most one value while the ECUs are talking, the board falls back
+  to one PID per request until it restarts (`group=off`). With the 8 PIDs
+  of the app that is 2 requests per round, each value about every 40 ms
+  instead of 0.16 s. Grouping of watched PIDs is not yet tested in the
+  car (grouped one-off requests are). A client's list is dropped 10 s
   after its last WATCH. Only the WATCH crosses the WiFi, so the rate on
   the bus is steady whatever the clients' WiFi does.
 - **One-off values: REQUEST** (e.g. the VIN, `09 02`). Accepted requests

@@ -113,4 +113,102 @@ inline void buildFlowControl(uint8_t data[8]) {
   data[2] = 0;
 }
 
+// --- Grouping watched PIDs (several per request) ---
+
+// Takes the next group from the round-robin list pids[0..n), starting at
+// `start`: up to `max` PIDs whose answer length is known (so clients can
+// split the answer), or a single PID of unknown length on its own.
+// Writes them to out[] and returns how many were taken (0 if n == 0).
+inline int nextPidGroup(const uint8_t* pids, int n, int start, int max, uint8_t* out) {
+  if (n <= 0 || max <= 0) return 0;
+  if (max > n) max = n;
+  uint8_t first = pids[start % n];
+  out[0] = first;
+  if (mode01DataLength(first) == 0) return 1;
+  int taken = 1;
+  while (taken < max) {
+    uint8_t pid = pids[(start + taken) % n];
+    if (mode01DataLength(pid) == 0) break;  // goes alone, next time
+    out[taken++] = pid;
+  }
+  return taken;
+}
+
+// Number of (PID, data) pairs in a complete positive mode 01 answer r[0..n)
+// (r[0] == 0x41). Stops at a PID of unknown length, which is still counted.
+// 0 if r is not a positive mode 01 answer.
+inline int countMode01Values(const uint8_t* r, size_t n) {
+  if (n < 2 || r[0] != kPositiveResponse + kModeCurrentData) return 0;
+  int count = 0;
+  size_t pos = 1;
+  while (pos < n) {
+    count++;
+    int len = mode01DataLength(r[pos]);
+    if (len == 0) break;
+    pos += 1 + size_t(len);
+  }
+  return count;
+}
+
+// Reassembles one ISO-TP message (single frame, or first frame plus
+// consecutive frames) from the frames of one response ID.
+class IsoTpRx {
+ public:
+  static constexpr size_t kMaxLength = 64;  // plenty for mode 01 answers
+
+  // Feeds one frame; true when it completes a message (see data(),
+  // length()). A lost or out-of-order frame drops the message.
+  bool feed(const uint8_t* d, uint8_t dlc) {
+    if (dlc < 1) return false;
+    switch (d[0] >> 4) {
+      case kPciSingle: {
+        size_t len = d[0] & 0x0F;
+        if (len == 0 || len + 1 > dlc || len > kMaxLength) return false;
+        memcpy(_buf, d + 1, len);
+        _len = _have = len;
+        _active = false;
+        return true;
+      }
+      case kPciFirst: {
+        if (dlc < 2) return false;
+        _len = size_t(d[0] & 0x0F) << 8 | d[1];
+        if (_len > kMaxLength || _len < 7) {
+          _active = false;
+          return false;
+        }
+        _have = dlc - 2;
+        memcpy(_buf, d + 2, _have);
+        _nextSeq = 1;
+        _active = true;
+        return false;
+      }
+      case kPciConsecutive: {
+        if (!_active || (d[0] & 0x0F) != _nextSeq) {
+          _active = false;
+          return false;
+        }
+        _nextSeq = (_nextSeq + 1) & 0x0F;
+        size_t n = dlc - 1;
+        if (_have + n > _len) n = _len - _have;
+        memcpy(_buf + _have, d + 1, n);
+        _have += n;
+        if (_have < _len) return false;
+        _active = false;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  const uint8_t* data() const { return _buf; }
+  size_t length() const { return _len; }
+
+ private:
+  uint8_t _buf[kMaxLength];
+  size_t _len = 0, _have = 0;
+  uint8_t _nextSeq = 1;
+  bool _active = false;
+};
+
 }  // namespace obd
