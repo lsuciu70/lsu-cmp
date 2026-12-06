@@ -64,6 +64,8 @@ bool CmpSubscriber::open(const std::string& host, uint16_t controlPort, std::str
   _reachable = true;
   _hasStatus = false;
   _haveSeq = false;
+  _pidsDiscovery = -1;
+  _pidsQueriedMs = 0;
   _counters = {};
   return true;
 }
@@ -163,6 +165,14 @@ void CmpSubscriber::handlePacket(const uint8_t* data, size_t size, uint16_t srcP
     if (_cb.onRequestResult) _cb.onRequestResult(mode, pid, result);
     return;
   }
+  uint16_t discovery;
+  lsu::EcuSupport ecus[lsu::kMaxEcus];
+  int ecuCount;
+  if (lsu::decodePids(data, size, discovery, ecus, ecuCount)) {
+    _pidsDiscovery = discovery;
+    if (_cb.onPids) _cb.onPids(ecus, ecuCount);
+    return;
+  }
   if (lsu::isStatus(data, size)) {
     lsu::Status st;
     if (!lsu::decodeStatus(data, size, st)) {
@@ -178,6 +188,14 @@ void CmpSubscriber::handlePacket(const uint8_t* data, size_t size, uint16_t srcP
       if (_cb.onReachable) _cb.onReachable();
     }
     if (_cb.onStatus) _cb.onStatus(st);
+    // New supported PIDs on the board (version 2 STATUS): ask, at most once
+    // a second until they arrive.
+    int64_t now = monoMs();
+    if (st.busState != lsu::kStateUnknown && st.ecuCount > 0 && st.discovery != _pidsDiscovery &&
+        now - _pidsQueriedMs >= 1000) {
+      sendToEsp(lsu::kMagicQueryPids, 4);
+      _pidsQueriedMs = now;
+    }
     return;
   }
 

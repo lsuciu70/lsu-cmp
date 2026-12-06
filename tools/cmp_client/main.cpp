@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "cmp_subscriber.h"
+#include "lsu_bus.h"
 #include "obd_decoder.h"
 #include "pcap_file.h"
 
@@ -77,13 +78,21 @@ void printFrame(const cmp::DecodedCanPacket& p) {
 }
 
 // Prints what changed since the previous STATUS (nullptr: the first one).
+const char* busStateName(uint8_t s) {
+  return s == lsu::kStateUnknown ? "unknown (old firmware)" : bus::stateName(s);
+}
+
 void printStatusChange(const lsu::Status* old, const lsu::Status& st) {
   if (!old) {
     printf("subscribed: ESP32 up %us, CAN %s at %u kbit/s, %u frames received, "
-           "%u bus errors\n",
-           st.uptimeS, lsu::canStateName(st.canState), st.bitrateKbps, st.canRx, st.busErrors);
+           "%u bus errors, bus %s\n",
+           st.uptimeS, lsu::canStateName(st.canState), st.bitrateKbps, st.canRx, st.busErrors,
+           busStateName(st.busState));
     return;
   }
+  if (st.busState != old->busState)
+    printf("! bus: %s -> %s (%u kbit/s%s)\n", busStateName(old->busState), busStateName(st.busState),
+           st.bitrateKbps, st.idBits ? (st.idBits == 11 ? ", 11-bit IDs" : ", 29-bit IDs") : "");
   if (st.uptimeS < old->uptimeS) {
     printf("! ESP32 restarted (up %us)\n", st.uptimeS);
     return;
@@ -232,6 +241,25 @@ int main(int argc, char** argv) {
     std::string name = ObdDecoder::pidName(mode, pid);
     printf("> request %02X %02X%s%s: %s\n", mode, pid, name.empty() ? "" : " ",
            name.c_str(), lsu::requestResultName(result));
+  };
+  cb.onPids = [](const lsu::EcuSupport* ecus, int count) {
+    for (int i = 0; i < count; i++) {
+      std::string m01, m09;
+      char b[8];
+      for (int pid = 1; pid <= 256; pid++) {
+        if (!(ecus[i].mode01[(pid - 1) / 32] & (0x80000000u >> ((pid - 1) % 32)))) continue;
+        if (pid % 0x20 == 0) continue;  // the bitmap PIDs themselves
+        snprintf(b, sizeof(b), " %02X", pid);
+        m01 += b;
+      }
+      for (int pid = 1; pid <= 32; pid++)
+        if (ecus[i].mode09 & (0x80000000u >> (pid - 1))) {
+          snprintf(b, sizeof(b), " %02X", pid);
+          m09 += b;
+        }
+      printf("# ECU %03X supports mode 01:%s | mode 09:%s\n", ecus[i].id, m01.empty() ? " -" : m01.c_str(),
+             m09.empty() ? " -" : m09.c_str());
+    }
   };
   cb.onUnknownPacket = [](const uint8_t*, size_t size) {
     printf("? unexpected packet (%zu bytes)\n", size);

@@ -101,6 +101,36 @@ class ProtocolTest {
         assertNull(Lsu.decodeStatus(p, p.size - 1))
     }
 
+    @Test fun decodesStatusV2AndPids() {
+        val p = ByteArray(46)
+        "LSUA".toByteArray().copyInto(p)
+        p[4] = 2; p[5] = 1; p[6] = 0x01; p[7] = 0xF4.toByte()
+        p[40] = 4; p[41] = 11; p[42] = 1; p[44] = 0x00; p[45] = 0x07
+        val s = Lsu.decodeStatus(p, p.size)!!
+        assertEquals("ready", s.busStateName)
+        assertEquals(11, s.idBits)
+        assertEquals(1, s.ecuCount)
+        assertEquals(7, s.discovery)
+        // A version 1 STATUS (40 bytes) still decodes, bus state unknown.
+        val v1 = p.copyOf(40).also { it[4] = 1 }
+        assertEquals("unknown", Lsu.decodeStatus(v1, 40)!!.busStateName)
+
+        // PIDS with the Golf's 01 00 bitmap and 09 00 (test_protocol layout).
+        val pids = ByteArray(47)
+        "LSUP".toByteArray().copyInto(pids)
+        pids[5] = 7; pids[6] = 1
+        bytes(0x00, 0x00, 0x07, 0xE8, 0x98, 0x3B, 0xA0, 0x13).copyInto(pids, 7)
+        bytes(0x54, 0x60, 0x00, 0x00).copyInto(pids, 43)
+        val (discovery, ecus) = Lsu.decodePids(pids, pids.size)!!
+        assertEquals(7, discovery)
+        assertEquals(0x7E8, ecus[0].id)
+        assertTrue(ecus[0].supports(0x01, 0x0C))
+        assertFalse(ecus[0].supports(0x01, 0x0A))
+        assertTrue(ecus[0].supports(0x09, 0x02))
+        assertEquals(listOf(0x01, 0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x13, 0x1C, 0x1F), ecus[0].mode01Pids())
+        assertNull(Lsu.decodePids(pids, pids.size - 1))
+    }
+
     @Test fun decodesRequestResult() {
         val p = bytes('L'.code, 'S'.code, 'U'.code, 'K'.code, 0x09, 0x02, 3)
         val r = Lsu.decodeRequestResult(p, p.size)!!

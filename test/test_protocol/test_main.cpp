@@ -43,6 +43,56 @@ void test_status_round_trip() {
   TEST_ASSERT_EQUAL_STRING("bus-off", lsu::canStateName(out.canState));
 }
 
+void test_status_v2_fields_and_v1_compat() {
+  lsu::Status in = {lsu::kCanRunning, 500, 1, 2, 3, 4, 5, 6, 7, 8};
+  in.busState = 4;
+  in.idBits = 11;
+  in.ecuCount = 1;
+  in.discovery = 0x1234;
+  uint8_t buf[lsu::kStatusSize];
+  lsu::encodeStatus(in, buf);
+  TEST_ASSERT_EQUAL_HEX8(2, buf[4]);
+  lsu::Status out;
+  TEST_ASSERT_TRUE(lsu::decodeStatus(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL(4, out.busState);
+  TEST_ASSERT_EQUAL(11, out.idBits);
+  TEST_ASSERT_EQUAL(1, out.ecuCount);
+  TEST_ASSERT_EQUAL_HEX16(0x1234, out.discovery);
+  // A version 1 STATUS (older firmware, recordings): first 40 bytes.
+  buf[4] = 1;
+  TEST_ASSERT_TRUE(lsu::decodeStatus(buf, lsu::kStatusSizeV1, out));
+  TEST_ASSERT_EQUAL(500, out.bitrateKbps);
+  TEST_ASSERT_EQUAL(lsu::kStateUnknown, out.busState);
+  TEST_ASSERT_EQUAL(0, out.discovery);
+  TEST_ASSERT_FALSE(lsu::decodeStatus(buf, lsu::kStatusSize, out));  // v1 marker, v2 size
+}
+
+void test_pids_round_trip() {
+  lsu::EcuSupport in[2] = {};
+  in[0].id = 0x7E8;
+  in[0].mode01[0] = 0x983BA013;
+  in[0].mode01[4] = 0x00200000;
+  in[0].mode09 = 0x54600000;
+  in[1].id = 0x7E9;
+  uint8_t buf[lsu::kPidsMaxSize];
+  size_t n = lsu::encodePids(7, in, 2, buf);
+  TEST_ASSERT_EQUAL(7 + 2 * lsu::kPidsEcuSize, n);
+  TEST_ASSERT_EQUAL_HEX8('P', buf[3]);
+  TEST_ASSERT_EQUAL_HEX8(0x98, buf[11]);  // ECU 0, first bitmap byte
+  lsu::EcuSupport out[lsu::kMaxEcus];
+  uint16_t discovery = 0;
+  int count = 0;
+  TEST_ASSERT_TRUE(lsu::decodePids(buf, n, discovery, out, count));
+  TEST_ASSERT_EQUAL(7, discovery);
+  TEST_ASSERT_EQUAL(2, count);
+  TEST_ASSERT_EQUAL_HEX32(0x7E8, out[0].id);
+  TEST_ASSERT_EQUAL_HEX32(0x00200000, out[0].mode01[4]);
+  TEST_ASSERT_EQUAL_HEX32(0x54600000, out[0].mode09);
+  TEST_ASSERT_FALSE(lsu::decodePids(buf, n - 1, discovery, out, count));
+  const uint8_t query[] = {'L', 'S', 'U', 'Q'};
+  TEST_ASSERT_TRUE(lsu::isQueryPids(query, 4));
+}
+
 void test_status_not_confused_with_cmp() {
   const uint8_t cmpStart[] = {0x01, 0x00, 0x00, 0x01};
   TEST_ASSERT_FALSE(lsu::isStatus(cmpStart, sizeof(cmpStart)));
@@ -121,6 +171,8 @@ int main() {
   RUN_TEST(test_unsubscribe);
   RUN_TEST(test_status_round_trip);
   RUN_TEST(test_status_not_confused_with_cmp);
+  RUN_TEST(test_status_v2_fields_and_v1_compat);
+  RUN_TEST(test_pids_round_trip);
   RUN_TEST(test_request_round_trip);
   RUN_TEST(test_multi_pid_request_round_trip);
   RUN_TEST(test_request_result_round_trip);

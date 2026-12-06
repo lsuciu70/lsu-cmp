@@ -8,21 +8,15 @@
 // --- CAN / TWAI (SPEC.md §2, §3) ---
 constexpr int kCanTxGpio = 1;  // WCMCU-230 CTX (see CAN_ACK)
 constexpr int kCanRxGpio = 3;  // WCMCU-230 CRX
-// 1: TWAI normal mode. The controller ACKs every valid frame and sends
-//    error frames; the firmware transmits only OBD2 requests and their
-//    flow control (SPEC.md §9).
-//    Needed on the Golf 7 OBD2 bus: without any ACKing node the sender
-//    retransmits the same frame back to back (in-car test, 2026-10-17).
-// 0: listen-only, the node never drives the bus.
-// Normal mode is only safe with the right bitrate: a wrong one makes this
-// node send error frames on the live bus.
+// The bitrate (500 or 250 kbit/s) and the mode are found at run time by
+// the bus detection (SPEC.md §10, lsu_bus.h): listen-only until clean
+// frames confirm the bitrate, then normal mode (ACK), which the Golf 7
+// needs (without any ACKing node its OBD2 bus repeats one frame back to
+// back, in-car test 2026-10-17). OBD2 requests only when a client asks.
+// 1: allow normal mode and requests as the detection decides.
+// 0: listen-only for good, the node never drives the bus.
 #ifndef CAN_ACK
 #define CAN_ACK 1
-#endif
-// 500 kbit/s first (ISO 15765-4). If the stats log shows many bus errors,
-// try 250.
-#ifndef CAN_BITRATE_KBPS
-#define CAN_BITRATE_KBPS 500
 #endif
 
 // --- ASAM CMP identifiers ---
@@ -65,6 +59,11 @@ constexpr int kRequestQueueLen = 8;
 // requests/s into a sleeping bus. Full rate again at the first answer.
 constexpr uint32_t kEcuSilentMs = 2000;
 constexpr uint32_t kSlowPollMs = 1000;
+// Discovery (01 00, 20, ... and 09 00 per ECU): one step per
+// kDiscoveryIntervalMs; a step unanswered kDiscoveryAttempts times while
+// the ECUs answer other requests is skipped.
+constexpr uint32_t kDiscoveryIntervalMs = 100;
+constexpr int kDiscoveryAttempts = 3;
 // A first frame on 0x7E8..0x7EF gets a flow control only this long after
 // our last request, so we never answer for another tester on the bus.
 constexpr uint32_t kFlowControlWindowMs = 1000;

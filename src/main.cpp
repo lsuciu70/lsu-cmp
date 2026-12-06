@@ -1,17 +1,22 @@
 // ESP32-C3 CAN -> ASAM CMP UDP sender (SPEC.md).
 //
 // Tasks:
-//   capture  - TWAI receive (ACKs unless CAN_ACK=0, config.h), timestamps
-//              frames, queues them while a subscriber is active (SPEC.md
-//              §5.1); sends the ISO-TP flow control for multi-frame OBD2
-//              responses (lsu_obd.h)
+//   bus      - detects the bus safely and drives the TWAI mode (SPEC.md
+//              §10, lsu_bus.h): listen-only at 500 / 250 kbit/s, ACK once
+//              the bitrate is confirmed, OBD2 probe only when a client asks,
+//              back to listen-only on bus errors after our transmissions
+//   capture  - TWAI receive (can_driver.h), timestamps frames, queues them
+//              while a subscriber is active (SPEC.md §5.1); sends the ISO-TP
+//              flow control for multi-frame OBD2 responses (lsu_obd.h);
+//              records the ECUs' supported PIDs from discovery answers
 //   sender   - one CMP packet per CAN frame, UDP from the data port to the
 //              subscriber (§5.2)
 //   control  - receives SUBSCRIBE / UNSUBSCRIBE / REQUEST / WATCH on the
 //              control port, replies STATUS / REQUEST_RESULT; queues
 //              one-off OBD2 requests, keeps each client's watched PIDs
-//   requests - every 20 ms puts one OBD2 request on the bus: a queued
-//              one-off, else the next watched PID (SPEC.md §9)
+//   requests - every 20 ms puts one OBD2 request on the bus: a discovery
+//              step, a queued one-off, else the next watched PID (SPEC.md
+//              §9); only while the bus state allows it
 //   loop()   - LsuWifi web UI, ArduinoOTA, TCP log client and a periodic
 //              stats log (net_log.h: USB serial + TCP port kLogTcpPort)
 //
@@ -26,14 +31,15 @@
 #include <Arduino.h>
 #include <ArduinoOTA.h>
 #include <LsuWifi.h>
-#include <driver/twai.h>
 #include <esp_timer.h>
 #include <lwip/sockets.h>
 
 #include <atomic>
 
+#include "can_driver.h"
 #include "cmp_encoder.h"
 #include "config.h"
+#include "lsu_bus.h"
 #include "lsu_obd.h"
 #include "lsu_protocol.h"
 #include "net_log.h"
@@ -107,6 +113,120 @@ volatile bool statSlowPoll = true;
 // esp_timer ms of the last OBD2 request put on the bus, 0 = none yet.
 std::atomic<uint32_t> lastRequestMs{0};
 
+// --- Bus detection (bus task, lsu_bus.h) ---
+std::atomic<uint8_t> busState{bus::kListening};
+std::atomic<bool> clientWantsData{false};  // set by the request task
+uint8_t idBits = 0;                        // 11 once an ECU answered
+
+void setBusState(uint8_t s, const char* why) {
+  if (busState == s) return;
+  busState = s;
+  netLog.printf("[bus] %s: %s\n", bus::stateName(s), why);
+}
+
+// --- Supported PIDs per ECU (discovery, guarded by discoMux) ---
+portMUX_TYPE discoMux = portMUX_INITIALIZER_UNLOCKED;
+bus::EcuPids ecus[lsu::kMaxEcus];  // slot = response ID - 0x7E8
+bool ecuSeen[lsu::kMaxEcus] = {};
+uint16_t discoveryCounter = 0;
+std::atomic<int> discoveryAttempts{0};  // same discovery step asked without progress
+
+int ecuCount() {
+  int n = 0;
+  portENTER_CRITICAL(&discoMux);
+  for (bool seen : ecuSeen) n += seen;
+  portEXIT_CRITICAL(&discoMux);
+  return n;
+}
+
+// Discovery answers are single frames: 41 <00|20|...> + 4 bytes, or
+// 49 00 + 4 bytes. Called by the capture task for every frame.
+void recordDiscoveryAnswer(const twai_message_t& msg) {
+  if (!obd::isResponseId(msg.identifier, msg.extd) || msg.data_length_code < 7) return;
+  const uint8_t* d = msg.data;
+  if ((d[0] >> 4) != obd::kPciSingle || (d[0] & 0x0F) < 6) return;
+  int slot = int(msg.identifier - obd::kFirstResponseId);
+  bool known = false;
+  portENTER_CRITICAL(&discoMux);
+  bus::EcuPids& e = ecus[slot];
+  e.id = msg.identifier;
+  bool changed = !ecuSeen[slot];
+  ecuSeen[slot] = true;
+  if (d[1] == obd::kPositiveResponse + obd::kModeCurrentData && d[2] % 0x20 == 0) {
+    e.applyMode01Bitmap(d[2], d + 3);
+    changed = known = true;
+  } else if (d[1] == obd::kPositiveResponse + obd::kModeVehicleInfo && d[2] == 0x00) {
+    e.applyMode09Bitmap(d + 3);
+    changed = known = true;
+  }
+  if (changed) discoveryCounter++;
+  if (known) discoveryAttempts = 0;
+  portEXIT_CRITICAL(&discoMux);
+}
+
+// The next discovery request, false if discovery is complete: 01 00 until
+// an ECU answered, then each ECU's next 01 xx bitmap, then 09 00.
+bool nextDiscoveryRequest(uint8_t& mode, uint8_t& pid) {
+  bool any = false, found = false;
+  portENTER_CRITICAL(&discoMux);
+  for (int i = 0; i < lsu::kMaxEcus && !found; i++) {
+    if (!ecuSeen[i]) continue;
+    any = true;
+    bus::EcuPids& e = ecus[i];
+    if (!e.mode01Done && e.nextBitmap) {
+      mode = obd::kModeCurrentData;
+      pid = e.nextBitmap;
+      found = true;
+    } else if (!e.mode01Done) {  // no 01 00 answer from this ECU yet
+      mode = obd::kModeCurrentData;
+      pid = 0x00;
+      found = true;
+    } else if (!e.mode09Done) {
+      mode = obd::kModeVehicleInfo;
+      pid = 0x00;
+      found = true;
+    }
+  }
+  if (!any) {
+    mode = obd::kModeCurrentData;
+    pid = 0x00;
+    found = true;
+  }
+  portEXIT_CRITICAL(&discoMux);
+  return found;
+}
+
+// A discovery step asked kDiscoveryAttempts times while the ECUs answer
+// other requests is given up (e.g. an ECU that does not answer 09 00).
+void giveUpDiscoveryStep(uint8_t mode, uint8_t pid) {
+  portENTER_CRITICAL(&discoMux);
+  for (int i = 0; i < lsu::kMaxEcus; i++) {
+    if (!ecuSeen[i]) continue;
+    bus::EcuPids& e = ecus[i];
+    if (mode == obd::kModeCurrentData && !e.mode01Done && (e.nextBitmap == pid || pid == 0)) {
+      e.mode01Done = true;
+      e.nextBitmap = 0;
+    }
+    if (mode == obd::kModeVehicleInfo) e.mode09Done = true;
+  }
+  discoveryCounter++;
+  portEXIT_CRITICAL(&discoMux);
+}
+
+// After discovery: is this mode 01 PID supported by some ECU? Before any
+// ECU's 01 00 answer, everything is allowed.
+bool pidSupported(uint8_t pid) {
+  bool anyBitmap = false, supported = false;
+  portENTER_CRITICAL(&discoMux);
+  for (int i = 0; i < lsu::kMaxEcus; i++) {
+    if (!ecuSeen[i] || ecus[i].mode01[0] == 0) continue;
+    anyBitmap = true;
+    supported = supported || ecus[i].supports(obd::kModeCurrentData, pid);
+  }
+  portEXIT_CRITICAL(&discoMux);
+  return !anyBitmap || supported;
+}
+
 uint32_t nowMs() { return uint32_t(esp_timer_get_time() / 1000); }
 
 bool sameAddr(const sockaddr_in& a, const sockaddr_in& b) {
@@ -139,32 +259,6 @@ bool isSubscriber(const sockaddr_in& addr) {
   bool found = findSubscriber(addr) >= 0;
   portEXIT_CRITICAL(&subMux);
   return found;
-}
-
-void startTwai() {
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
-      (gpio_num_t)kCanTxGpio, (gpio_num_t)kCanRxGpio,
-      CAN_ACK ? TWAI_MODE_NORMAL : TWAI_MODE_LISTEN_ONLY);
-  g.rx_queue_len = kTwaiRxQueueLen;
-#if CAN_BITRATE_KBPS == 500
-  twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
-#elif CAN_BITRATE_KBPS == 250
-  twai_timing_config_t t = TWAI_TIMING_CONFIG_250KBITS();
-#else
-#error "CAN_BITRATE_KBPS must be 500 or 250"
-#endif
-  // Open filter: 11- and 29-bit IDs, no masking (SPEC.md §3).
-  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-
-  esp_err_t err = twai_driver_install(&g, &t, &f);
-  if (err == ESP_OK) err = twai_start();
-  if (err != ESP_OK) {
-    netLog.printf("[can] TWAI start failed: %s\n", esp_err_to_name(err));
-    return;
-  }
-  netLog.printf("[can] TWAI %s, %d kbit/s, RX GPIO%d\n",
-                CAN_ACK ? "normal (ACK, OBD2 requests)" : "listen-only",
-                CAN_BITRATE_KBPS, kCanRxGpio);
 }
 
 int openUdpSocket(uint16_t port) {
@@ -200,20 +294,21 @@ bool openSockets() {
 // Single shot: no automatic retransmission, so a frame nobody ACKs (bus
 // asleep, ignition off) is not repeated back to back on the bus.
 bool transmit(uint32_t id, const uint8_t data[8]) {
+  if (!CAN_ACK || !bus::mayTransmit(busState)) return false;
   twai_message_t m{};
   m.identifier = id;
   m.data_length_code = 8;
   m.self = 1;
   m.ss = 1;
   memcpy(m.data, data, 8);
-  if (twai_transmit(&m, pdMS_TO_TICKS(10)) == ESP_OK) return true;
+  if (can::transmit(m)) return true;
   statTxErr++;
   return false;
 }
 
 // Multi-frame OBD2 response to our request: tell the ECU to continue.
 void maybeSendFlowControl(const twai_message_t& msg) {
-  if (!CAN_ACK || !obd::isFirstFrame(msg.identifier, msg.extd, msg.data_length_code, msg.data))
+  if (!obd::isFirstFrame(msg.identifier, msg.extd, msg.data_length_code, msg.data))
     return;
   uint32_t last = lastRequestMs;
   if (last == 0 || nowMs() - last > kFlowControlWindowMs) return;
@@ -253,7 +348,8 @@ bool popRequest(ObdRequest& out) {
 uint8_t handleRequest(const sockaddr_in& from, uint8_t mode, const uint8_t* pids, int count) {
   if (!isSubscriber(from)) return lsu::kRequestNotSubscribed;
   if (!obd::isAllowedRequest(mode, pids, count)) return lsu::kRequestNotAllowed;
-  if (!CAN_ACK) return lsu::kRequestTxDisabled;
+  if (!CAN_ACK || busState == bus::kUnsupported || busState == bus::kTxErrors)
+    return lsu::kRequestTxDisabled;
   ObdRequest req;
   req.mode = mode;
   req.count = uint8_t(count);
@@ -306,6 +402,21 @@ int watchedPids(lsu::WatchEntry out[]) {
     }
   }
   portEXIT_CRITICAL(&subMux);
+  // Drop what the car does not support, once discovery knows it.
+  int kept = 0;
+  for (int i = 0; i < n; i++)
+    if (pidSupported(out[i].pid)) out[kept++] = out[i];
+  return kept;
+}
+
+int watchedPidsUnfiltered() {
+  int n = 0;
+  int64_t nowUs = esp_timer_get_time();
+  portENTER_CRITICAL(&subMux);
+  for (const Subscriber& s : subscribers) {
+    if (s.active && nowUs - s.watchSeenUs <= (int64_t)lsu::kWatchTimeoutMs * 1000) n += s.watchCount;
+  }
+  portEXIT_CRITICAL(&subMux);
   return n;
 }
 
@@ -318,17 +429,28 @@ void sendRequest(uint8_t mode, const uint8_t* pids, int count) {
   if (transmit(obd::kFunctionalRequestId, data)) statObdRequests++;
 }
 
-// Every kMinRequestIntervalMs: a queued one-off request if any, otherwise
-// the next watched PID (slowly while the ECUs are silent).
+// Every kMinRequestIntervalMs, while the bus state allows transmitting: a
+// discovery step, else a queued one-off request, else the next watched PID
+// (all slowly while the ECUs are silent).
 void requestTask(void*) {
   lsu::WatchEntry watched[kMaxSubscribers * lsu::kMaxWatch];
   int next = 0;
   uint32_t lastPollMs = 0;
+  uint32_t lastDiscoveryMs = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(kMinRequestIntervalMs));
     uint32_t now = nowMs();
     uint32_t answer = lastAnswerMs;
     bool slow = answer == 0 || now - answer > kEcuSilentMs;
+    portENTER_CRITICAL(&requestMux);
+    bool queued = requestCount > 0;
+    portEXIT_CRITICAL(&requestMux);
+    clientWantsData = queued || watchedPidsUnfiltered() > 0;
+    uint8_t st = busState;
+    if (st != bus::kProbing && st != bus::kReady || !clientWantsData) {
+      statWatched = 0;
+      continue;  // the bus task decides; nothing goes on the bus unasked
+    }
     int n = watchedPids(watched);
     if (n > 0 && slow != statSlowPoll)
       netLog.printf(slow ? "[obd] no answers, polling slowly\n" : "[obd] answers, polling at full rate\n");
@@ -336,7 +458,20 @@ void requestTask(void*) {
     statWatched = n;
 
     ObdRequest r;
-    if (popRequest(r)) {
+    uint8_t dMode, dPid;
+    bool discovering = nextDiscoveryRequest(dMode, dPid);
+    if (discovering && now - lastDiscoveryMs >= (slow ? kSlowPollMs : kDiscoveryIntervalMs)) {
+      // Given up only while the ECUs answer other requests.
+      if (!slow && ++discoveryAttempts > kDiscoveryAttempts) {
+        discoveryAttempts = 0;
+        netLog.printf("[obd] no answer to %02X %02X, discovery step skipped\n", dMode, dPid);
+        giveUpDiscoveryStep(dMode, dPid);
+      } else {
+        sendRequest(dMode, &dPid, 1);
+      }
+      lastDiscoveryMs = now;
+      lastPollMs = now;
+    } else if (popRequest(r)) {
       sendRequest(r.mode, r.pids, r.count);
     } else if (n > 0 && (!slow || now - lastPollMs >= kSlowPollMs)) {
       const lsu::WatchEntry& w = watched[next++ % n];
@@ -350,10 +485,11 @@ void captureTask(void*) {
   QueuedFrame q;
   twai_message_t msg;
   for (;;) {
-    if (twai_receive(&msg, portMAX_DELAY) != ESP_OK) continue;
+    if (!can::receive(msg, 100)) continue;
     q.rxUs = esp_timer_get_time();
     statRx++;
     if (obd::isResponseId(msg.identifier, msg.extd)) lastAnswerMs = nowMs() | 1;
+    recordDiscoveryAnswer(msg);
     maybeSendFlowControl(msg);
     if (!anySubscriber()) {
       statNoSubscriber++;
@@ -413,10 +549,10 @@ void senderTask(void*) {
 
 lsu::Status currentStatus() {
   twai_status_info_t st{};
-  twai_get_status_info(&st);
+  if (!can::status(st)) st.state = TWAI_STATE_STOPPED;
   lsu::Status s;
   s.canState = st.state;
-  s.bitrateKbps = CAN_BITRATE_KBPS;
+  s.bitrateKbps = can::bitrate();
   s.canRx = statRx;
   s.sent = statSent;
   s.queueFull = statQueueFull;
@@ -425,7 +561,148 @@ lsu::Status currentStatus() {
   s.rxMissed = st.rx_missed_count;
   s.rxOverrun = st.rx_overrun_count;
   s.uptimeS = esp_timer_get_time() / 1000000;
+  s.busState = busState;
+  s.idBits = idBits;
+  s.ecuCount = uint8_t(ecuCount());
+  portENTER_CRITICAL(&discoMux);
+  s.discovery = discoveryCounter;
+  portEXIT_CRITICAL(&discoMux);
   return s;
+}
+
+void sendPids(const sockaddr_in& to) {
+  lsu::EcuSupport list[lsu::kMaxEcus];
+  int n = 0;
+  uint16_t counter;
+  portENTER_CRITICAL(&discoMux);
+  for (int i = 0; i < lsu::kMaxEcus; i++) {
+    if (!ecuSeen[i]) continue;
+    list[n].id = ecus[i].id;
+    memcpy(list[n].mode01, ecus[i].mode01, sizeof(list[n].mode01));
+    list[n].mode09 = ecus[i].mode09;
+    n++;
+  }
+  counter = discoveryCounter;
+  portEXIT_CRITICAL(&discoMux);
+  uint8_t buf[lsu::kPidsMaxSize];
+  size_t len = lsu::encodePids(counter, list, n, buf);
+  sendto(controlSocket, buf, len, 0, (const sockaddr*)&to, sizeof(to));
+}
+
+// Bus detection and the TWAI mode (SPEC.md §10, lsu_bus.h). Runs every
+// 50 ms; judges kListenMs windows of frames and bus errors.
+void busTask(void*) {
+  const bool canAck = CAN_ACK;
+  uint16_t kbps = 500;
+  bool errorsAt500 = false;
+  bool confirmed = false;  // bitrate proven by clean frames or an ECU answer
+  uint32_t lastClientMs = 0;
+  can::start(kbps, true);
+  setBusState(bus::kListening, "listen-only at 500 kbit/s");
+  uint32_t windowStart = nowMs();
+  uint32_t rxAtStart = statRx;
+  uint32_t errAtStart = 0;
+  uint32_t txAtWindow = statObdRequests + statFlowControls;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+    uint32_t now = nowMs();
+    uint8_t st = busState;
+    twai_status_info_t info{};
+    can::status(info);
+    uint32_t frames = statRx - rxAtStart;
+    uint32_t errors = info.bus_error_count - errAtStart;
+    auto newWindow = [&] {
+      windowStart = now;
+      rxAtStart = statRx;
+      errAtStart = info.bus_error_count;
+      txAtWindow = statObdRequests + statFlowControls;
+    };
+    auto restart = [&](uint16_t k, bool listen) {
+      kbps = k;
+      can::start(kbps, listen);
+      can::status(info);
+      info.bus_error_count = 0;  // counters reset by the restart
+      newWindow();
+    };
+
+    if (st == bus::kUnsupported || st == bus::kTxErrors) continue;  // until restart
+    if (clientWantsData) lastClientMs = now;
+
+    if (st == bus::kListening || st == bus::kSilent) {
+      if (now - windowStart < bus::kListenMs) {
+        // A client wants data on a silent bus: probe at 500 kbit/s.
+        if (st == bus::kSilent && clientWantsData && canAck) {
+          restart(500, false);
+          setBusState(bus::kProbing, "a client wants data, probing 01 00 at 500 kbit/s");
+        }
+        continue;
+      }
+      bus::Verdict v = bus::judgeListen(frames, errors);
+      if (v == bus::kClean) {
+        confirmed = true;
+        if (canAck) restart(kbps, false);
+        else newWindow();
+        char why[48];
+        snprintf(why, sizeof(why), "clean frames at %u kbit/s", kbps);
+        setBusState(bus::kConfirmed, why);
+      } else if (v == bus::kErrors) {
+        if (kbps == 500) {
+          errorsAt500 = true;
+          restart(250, true);
+          setBusState(bus::kListening, "errors at 500 kbit/s, listen-only at 250");
+        } else if (errorsAt500) {
+          restart(500, true);
+          setBusState(bus::kUnsupported, "errors at 500 and 250 kbit/s (CAN-FD?), passive until restart");
+        } else {
+          restart(500, true);
+          setBusState(bus::kListening, "errors at 250 kbit/s, listen-only at 500");
+        }
+      } else {  // quiet
+        if (kbps != 500) restart(500, true);
+        else newWindow();
+        errorsAt500 = false;
+        setBusState(bus::kSilent, "no traffic yet, listen-only at 500 kbit/s");
+      }
+      continue;
+    }
+
+    if (st == bus::kConfirmed) {
+      if (clientWantsData && canAck) setBusState(bus::kProbing, "a client wants data, probing 01 00");
+      if (now - windowStart >= bus::kListenMs) newWindow();
+      continue;
+    }
+
+    // Probing / ready: normal mode, we may transmit.
+    if (st == bus::kProbing && lastAnswerMs != 0 && now - lastAnswerMs < kEcuSilentMs) {
+      confirmed = true;
+      idBits = 11;
+      setBusState(bus::kReady, "an ECU answered, discovery");
+    }
+    if (!confirmed) {
+      // 500 kbit/s only assumed on a silent bus. In normal mode a wrong
+      // bitrate makes this node send error frames even without our own
+      // frames, so any errors, or the client leaving, mean listen-only
+      // again and a new detection.
+      if (errors >= 3) {
+        restart(500, true);
+        setBusState(bus::kListening, "bus errors at an unconfirmed bitrate, listen-only again");
+        continue;
+      }
+      if (now - lastClientMs > lsu::kWatchTimeoutMs) {
+        restart(500, true);
+        setBusState(bus::kSilent, "no client any more, listen-only at 500 kbit/s");
+        continue;
+      }
+    }
+    // Too many bus errors right after our own frames: listen-only for good.
+    bool transmitted = statObdRequests + statFlowControls != txAtWindow;
+    if (transmitted && errors >= bus::kTxErrorLimit) {
+      restart(kbps, true);
+      setBusState(bus::kTxErrors, "bus errors after our requests, listen-only until restart");
+      continue;
+    }
+    if (now - windowStart >= bus::kTxErrorWindowMs) newWindow();
+  }
 }
 
 void sendStatus(const sockaddr_in& to) {
@@ -448,7 +725,9 @@ void controlTask(void*) {
     int pidCount;
     lsu::WatchEntry watch[lsu::kMaxWatch];
     int watchCount;
-    if (n > 0 && lsu::decodeWatch(buf, n, watch, watchCount)) {
+    if (n > 0 && lsu::isQueryPids(buf, n)) {
+      if (isSubscriber(from)) sendPids(from);
+    } else if (n > 0 && lsu::decodeWatch(buf, n, watch, watchCount)) {
       handleWatch(from, watch, watchCount);
     } else if (n > 0 && lsu::decodeRequest(buf, n, mode, pids, pidCount)) {
       uint8_t reply[lsu::kRequestResultSize];
@@ -522,7 +801,7 @@ void logStats() {
   netLog.printf(
       "[stats] can=%s rx=%lu no_sub=%lu q_full=%lu sent=%lu send_err=%lu | "
       "twai missed=%lu overrun=%lu bus_err=%lu | obd req=%lu busy=%lu fc=%lu tx_err=%lu "
-      "watch=%d%s | "
+      "watch=%d%s | bus=%s %ukbit ecus=%d disc=%u | "
       "sub=%s\n",
       lsu::canStateName(st.canState), (unsigned long)st.canRx,
       (unsigned long)statNoSubscriber, (unsigned long)st.queueFull,
@@ -530,20 +809,13 @@ void logStats() {
       (unsigned long)st.rxMissed, (unsigned long)st.rxOverrun,
       (unsigned long)st.busErrors, (unsigned long)statObdRequests, (unsigned long)statObdBusy,
       (unsigned long)statFlowControls, (unsigned long)statTxErr, statWatched,
-      statWatched ? (statSlowPoll ? " slow" : " fast") : "", ip);
+      statWatched ? (statSlowPoll ? " slow" : " fast") : "", bus::stateName(st.busState),
+      st.bitrateKbps, st.ecuCount, st.discovery, ip);
 }
 
 // Since we transmit, the controller can end up bus-off (e.g. requests with
 // no other node to ACK them). Recover, then restart once it has.
-void checkBusOff() {
-  twai_status_info_t st{};
-  if (twai_get_status_info(&st) != ESP_OK) return;
-  if (st.state == TWAI_STATE_BUS_OFF) {
-    if (twai_initiate_recovery() == ESP_OK) netLog.print("[can] bus-off, recovering\n");
-  } else if (st.state == TWAI_STATE_STOPPED) {
-    if (twai_start() == ESP_OK) netLog.print("[can] recovered, restarted\n");
-  }
-}
+void checkBusOff() { can::recoverIfBusOff(); }
 
 // LsuWifi follows the board between networks (e.g. home router -> phone
 // hotspot) but logs only to USB; report each change on the TCP log too.
@@ -592,7 +864,6 @@ void setup() {
   Serial.begin(115200);
   netLog.printf("[boot] lsu-cmp, reset reason %d\n", (int)esp_reset_reason());
   frameQueue = xQueueCreate(kFrameQueueLen, sizeof(QueuedFrame));
-  startTwai();  // transmits only on a REQUEST, which needs WiFi: safe before it
 
   LsuWifi.begin();  // blocks until connected or the AP is up
   netLog.printf("[net] %s, IP %s, UDP data port %u, control port %u\n",
@@ -602,6 +873,7 @@ void setup() {
   startOta();  // before the socket, so a bind failure can't block updates
 
   if (!openSockets()) return;
+  xTaskCreate(busTask, "bus", 3072, nullptr, 5, nullptr);
   xTaskCreate(captureTask, "capture", 3072, nullptr, 5, nullptr);
   xTaskCreate(senderTask, "sender", 4096, nullptr, 4, nullptr);
   xTaskCreate(requestTask, "requests", 3072, nullptr, 4, nullptr);
