@@ -160,6 +160,32 @@ class ObdDecoderTest {
         assertEquals("01 02", v[1].text)
     }
 
+    // Bytes the Golf sent on 2026-12-06 (recordings pids1/pids2/pids9).
+    @Test fun decodesGolfDiscoveryPids() {
+        val dec = ObdDecoder()
+        fun one(vararg d: Int) = dec.feed(frame(0x7E8, *d)).single()
+        assertEquals("MIL off, 0 DTC(s), diesel", one(0x06, 0x41, 0x01, 0x00, 0x0E, 0xEB, 0x03).text)
+        assertEquals(379.0, one(0x04, 0x41, 0x23, 0x0E, 0xCE).value!!, 1e-9)
+        assertEquals(780.0, one(0x04, 0x41, 0x31, 0x03, 0x0C).value!!, 1e-9)
+        assertEquals("sensor 1 26 °C", one(0x05, 0x41, 0x67, 0x01, 0x42, 0x00).text)
+        assertEquals("sensor 1 14 °C, sensor 2 11 °C", one(0x07, 0x41, 0x77, 0x03, 0x36, 0x33, 0x00, 0x00).text)
+        // 01 78, 11 bytes: first frame + one consecutive frame.
+        assertTrue(dec.feed(frame(0x7E8, 0x10, 0x0B, 0x41, 0x78, 0x05, 0x06, 0xE7, 0x00)).isEmpty())
+        val egt = dec.feed(frame(0x7E8, 0x21, 0x00, 0x05, 0xAF, 0x00, 0x00)).single()
+        assertEquals("sensor 1 136.7 °C, sensor 3 105.5 °C", egt.text)
+        assertEquals(136.7, egt.value!!, 1e-9)
+    }
+
+    @Test fun decodesCalibrationIdAndCvn() {
+        val dec = ObdDecoder()
+        val id = "04L056GT3757BEAD".map { it.code }.toIntArray()
+        assertTrue(dec.feed(frame(0x7E8, 0x10, 0x13, 0x49, 0x04, 0x01, id[0], id[1], id[2])).isEmpty())
+        assertTrue(dec.feed(frame(0x7E8, 0x21, *id.sliceArray(3..9))).isEmpty())
+        assertEquals("04L056GT3757BEAD", dec.feed(frame(0x7E8, 0x22, *id.sliceArray(10..15))).single().text)
+        val cvn = dec.feed(frame(0x7E8, 0x07, 0x49, 0x06, 0x01, 0xD7, 0xAA, 0xEF, 0xF7)).single()
+        assertEquals("D7 AA EF F7", cvn.text)
+    }
+
     @Test fun dropsMultiFrameWithLostFrame() {
         val dec = ObdDecoder()
         dec.feed(frame(0x7E8, 0x10, 0x14, 0x49, 0x02, 0x01, 'W'.code, 'V'.code, 'W'.code))

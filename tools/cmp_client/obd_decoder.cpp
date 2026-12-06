@@ -27,12 +27,18 @@ constexpr PidFormula kMode01[] = {
     {0x10, "MAF air flow", 2, 0.01, 0, "g/s"},
     {0x11, "throttle position", 1, 100.0 / 255, 0, "%"},
     {0x1F, "run time since start", 2, 1, 0, "s"},
+    {0x21, "distance with MIL on", 2, 1, 0, "km"},
+    {0x23, "fuel rail pressure", 2, 0.1, 0, "bar"},  // 10 kPa per bit
+    {0x30, "warm-ups since codes cleared", 1, 1, 0, ""},
+    {0x31, "distance since codes cleared", 2, 1, 0, "km"},
     {0x2F, "fuel level", 1, 100.0 / 255, 0, "%"},
     {0x33, "barometric pressure", 1, 1, 0, "kPa"},
     {0x42, "control module voltage", 2, 0.001, 0, "V"},
+    {0x45, "relative throttle position", 1, 100.0 / 255, 0, "%"},
     {0x46, "ambient air temperature", 1, 1, -40, "°C"},
     {0x49, "accelerator pedal D", 1, 100.0 / 255, 0, "%"},
     {0x4A, "accelerator pedal E", 1, 100.0 / 255, 0, "%"},
+    {0x4C, "commanded throttle actuator", 1, 100.0 / 255, 0, "%"},
     {0x5C, "engine oil temperature", 1, 1, -40, "°C"},
 };
 
@@ -59,6 +65,58 @@ std::string ascii(const uint8_t* p, size_t n) {
   return s;
 }
 
+std::string fmt(const char* format, double v) {
+  char b[32];
+  snprintf(b, sizeof(b), format, v);
+  return b;
+}
+
+// Temperatures of the sensors flagged in the support byte v[0] (bit i =
+// sensor i+1), each `width` bytes after it: "sensor 1 26 °C, sensor 3 ...".
+std::string sensorTemperatures(const uint8_t* v, size_t nv, int sensors, int width, double scale,
+                               double offset) {
+  std::string out;
+  for (int i = 0; i < sensors; i++) {
+    size_t at = 1 + size_t(i * width);
+    if (!(v[0] & (1 << i)) || at + width > nv) continue;
+    double raw = width == 1 ? v[at] : v[at] * 256.0 + v[at + 1];
+    if (!out.empty()) out += ", ";
+    out += "sensor " + std::to_string(i + 1) + " " + fmt("%g", raw * scale + offset) + " °C";
+  }
+  return out.empty() ? "no sensor" : out;
+}
+
+// PIDs with more than one value, or not a number (SAE J1979); empty if
+// `pid` is not one of them.
+std::string describeSpecial(uint8_t mode, uint8_t pid, const uint8_t* v, size_t nv) {
+  if (mode == obd::kModeCurrentData) {
+    switch (pid) {
+      case 0x01:  // A: bit 7 MIL, bits 0-6 DTC count; B bit 3: compression ignition
+        if (nv < 2) break;
+        return std::string("MIL ") + ((v[0] & 0x80) ? "ON" : "off") + ", " +
+               std::to_string(v[0] & 0x7F) + " DTC(s)" + ((v[1] & 0x08) ? ", diesel" : "");
+      case 0x67:  // engine coolant temperature, sensors 1-2: A - 40
+        if (nv < 3) break;
+        return "coolant temperature: " + sensorTemperatures(v, nv, 2, 1, 1, -40);
+      case 0x77:  // charge air cooler temperature, bank 1/2 sensor 1/2: A - 40
+        if (nv < 5) break;
+        return "charge air cooler temperature: " + sensorTemperatures(v, nv, 4, 1, 1, -40);
+      case 0x78:  // exhaust gas temperature bank 1, sensors 1-4: (256A+B)/10 - 40
+        if (nv < 9) break;
+        return "exhaust gas temperature: " + sensorTemperatures(v, nv, 4, 2, 0.1, -40);
+    }
+  }
+  if (mode == obd::kModeVehicleInfo && nv >= 1) {
+    if (pid == 0x04) {  // count + 16 ASCII characters per calibration ID
+      std::string ids;
+      for (size_t at = 1; at + 16 <= nv; at += 16) ids += (ids.empty() ? "" : ", ") + ascii(v + at, 16);
+      return "calibration ID: " + ids;
+    }
+    if (pid == 0x06) return "CVN: " + hex(v + 1, nv - 1);  // count + 4 bytes each
+  }
+  return "";
+}
+
 }  // namespace
 
 std::string ObdDecoder::pidName(uint8_t mode, uint8_t pid) {
@@ -68,6 +126,12 @@ std::string ObdDecoder::pidName(uint8_t mode, uint8_t pid) {
   }
   if (mode == obd::kModeVehicleInfo && pid == 0x02) return "VIN";
   if (mode == obd::kModeVehicleInfo && pid == 0x0A) return "ECU name";
+  if (mode == obd::kModeVehicleInfo && pid == 0x04) return "calibration ID";
+  if (mode == obd::kModeVehicleInfo && pid == 0x06) return "CVN";
+  if (mode == obd::kModeCurrentData && pid == 0x01) return "MIL and DTC count";
+  if (mode == obd::kModeCurrentData && pid == 0x67) return "coolant temperature (sensors)";
+  if (mode == obd::kModeCurrentData && pid == 0x77) return "charge air cooler temperature";
+  if (mode == obd::kModeCurrentData && pid == 0x78) return "exhaust gas temperature";
   return "";
 }
 
@@ -145,10 +209,14 @@ std::string ObdDecoder::describeValue(uint8_t mode, uint8_t pid, const uint8_t* 
   snprintf(b, sizeof(b), "%02X %02X  ", mode, pid);
   std::string line = b;
 
+  std::string special = describeSpecial(mode, pid, v, nv);
+  if (!special.empty()) return line + special;
+
   if (mode == obd::kModeCurrentData) {
     if (const PidFormula* f = findMode01(pid); f && nv >= size_t(f->bytes)) {
       double raw = f->bytes == 1 ? v[0] : v[0] * 256.0 + v[1];
-      snprintf(b, sizeof(b), "%s = %g %s", f->name, raw * f->scale + f->offset, f->unit);
+      snprintf(b, sizeof(b), "%s = %g%s%s", f->name, raw * f->scale + f->offset, *f->unit ? " " : "",
+               f->unit);
       return line + b;
     }
     if (pid % 0x20 == 0 && nv >= 4) {  // bit 31 = PID pid+1 ... bit 0 = pid+32

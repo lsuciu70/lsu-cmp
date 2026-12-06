@@ -200,8 +200,11 @@ the internal queue.
    also every 4 s. Answers are decoded
    on lines starting with `=` (`= ECU 7E8  01 0C  engine speed = 800.5
    rpm`), refused requests on lines starting with `>`. Decoded: supported
-   PIDs (01 00, 20, 40, ...), a dozen common mode 01 PIDs, VIN and ECU
-   name; anything else is shown in hex.
+   PIDs (01 00, 20, 40, ...), about 25 mode 01 PIDs (incl. MIL and DTC
+   count 01 01, rail pressure 01 23, coolant / charge air / exhaust gas
+   temperature sensors 01 67 / 77 / 78, distance and warm-ups since codes
+   cleared), VIN, calibration ID, CVN and ECU name; anything else (e.g. DPF
+   01 8B, EGR 01 69) is shown in hex.
 
    Recording: `--record drive.pcap` also writes every datagram from the
    ESP32 (CMP, STATUS, REQUEST_RESULT) to a pcap file, with its arrival
@@ -274,7 +277,8 @@ CMake builds the reusable part as the static library `cmp_subscriber`
 uses the same sources and writes its own `main`.
 
 Host tests (encoder, decoder, protocol, OBD2 frames): `pio test -e native`.
-pcap reader and writer: `ctest --test-dir tools/cmp_client/build`.
+pcap reader/writer and the OBD2 decoder (on bytes the Golf sent):
+`ctest --test-dir tools/cmp_client/build`.
 
 ## Android app
 

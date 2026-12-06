@@ -40,12 +40,18 @@ object Obd {
         0x10 to Formula("MAF air flow", 2, 0.01, 0.0, "g/s"),
         0x11 to Formula("throttle position", 1, 100.0 / 255, 0.0, "%"),
         0x1F to Formula("run time since start", 2, 1.0, 0.0, "s"),
+        0x21 to Formula("distance with MIL on", 2, 1.0, 0.0, "km"),
+        0x23 to Formula("fuel rail pressure", 2, 0.1, 0.0, "bar"),  // 10 kPa per bit
+        0x30 to Formula("warm-ups since codes cleared", 1, 1.0, 0.0, ""),
+        0x31 to Formula("distance since codes cleared", 2, 1.0, 0.0, "km"),
         0x2F to Formula("fuel level", 1, 100.0 / 255, 0.0, "%"),
         0x33 to Formula("barometric pressure", 1, 1.0, 0.0, "kPa"),
         0x42 to Formula("control module voltage", 2, 0.001, 0.0, "V"),
+        0x45 to Formula("relative throttle position", 1, 100.0 / 255, 0.0, "%"),
         0x46 to Formula("ambient air temperature", 1, 1.0, -40.0, "°C"),
         0x49 to Formula("accelerator pedal D", 1, 100.0 / 255, 0.0, "%"),
         0x4A to Formula("accelerator pedal E", 1, 100.0 / 255, 0.0, "%"),
+        0x4C to Formula("commanded throttle actuator", 1, 100.0 / 255, 0.0, "%"),
         0x5C to Formula("engine oil temperature", 1, 1.0, -40.0, "°C"),
     )
 
@@ -141,6 +147,7 @@ class ObdDecoder {
     }
 
     private fun value(ecu: Int, mode: Int, pid: Int, v: ByteArray): ObdValue {
+        special(ecu, mode, pid, v)?.let { return it }
         if (mode == Obd.MODE_CURRENT_DATA) {
             val f = Obd.MODE01[pid]
             if (f != null && v.size >= f.bytes) {
@@ -156,6 +163,48 @@ class ObdDecoder {
         }
         return ObdValue(ecu, mode, pid, "PID %02X %02X".format(mode, pid), null, "",
             v.joinToString(" ") { "%02X".format(it) })
+    }
+
+    /**
+     * PIDs with more than one value, or not a number (SAE J1979), as in
+     * tools/cmp_client/obd_decoder.cpp. For sensor lists [ObdValue.value] is
+     * the first sensor present; for 01 01 it is the DTC count.
+     */
+    private fun special(ecu: Int, mode: Int, pid: Int, v: ByteArray): ObdValue? {
+        fun text(name: String, value: Double?, unit: String, t: String) = ObdValue(ecu, mode, pid, name, value, unit, t)
+        if (mode == Obd.MODE_CURRENT_DATA) when (pid) {
+            0x01 -> if (v.size >= 2) {
+                val dtc = u8(v, 0) and 0x7F
+                val mil = if (u8(v, 0) and 0x80 != 0) "ON" else "off"
+                val diesel = if (u8(v, 1) and 0x08 != 0) ", diesel" else ""
+                return text("MIL and DTC count", dtc.toDouble(), "", "MIL $mil, $dtc DTC(s)$diesel")
+            }
+            0x67 -> if (v.size >= 3) return sensors("coolant temperature (sensors)", ecu, mode, pid, v, 2, 1, 1.0)
+            0x77 -> if (v.size >= 5) return sensors("charge air cooler temperature", ecu, mode, pid, v, 4, 1, 1.0)
+            0x78 -> if (v.size >= 9) return sensors("exhaust gas temperature", ecu, mode, pid, v, 4, 2, 0.1)
+        }
+        if (mode == Obd.MODE_VEHICLE_INFO && v.isNotEmpty()) when (pid) {
+            0x04 -> {  // count + 16 ASCII characters per calibration ID
+                val ids = (1 until v.size - 15 step 16).joinToString(", ") { at ->
+                    v.copyOfRange(at, at + 16).filter { it in 0x20..0x7E }.map { it.toInt().toChar() }.joinToString("")
+                }
+                return text("calibration ID", null, "", ids)
+            }
+            0x06 -> return text("CVN", null, "", v.drop(1).joinToString(" ") { "%02X".format(it) })
+        }
+        return null
+    }
+
+    /** Temperatures of the sensors flagged in v[0] (bit i = sensor i+1), (raw * scale) - 40. */
+    private fun sensors(name: String, ecu: Int, mode: Int, pid: Int, v: ByteArray, count: Int, width: Int,
+                        scale: Double): ObdValue {
+        val temps = (0 until count).mapNotNull { i ->
+            val at = 1 + i * width
+            if (u8(v, 0) and (1 shl i) == 0 || at + width > v.size) null
+            else (i + 1) to ((if (width == 1) u8(v, at) else u16(v, at)) * scale - 40)
+        }
+        val t = if (temps.isEmpty()) "no sensor" else temps.joinToString(", ") { (s, c) -> "sensor $s ${format(c)} °C" }
+        return ObdValue(ecu, mode, pid, name, temps.firstOrNull()?.second, "°C", t)
     }
 
     private fun format(v: Double) =
